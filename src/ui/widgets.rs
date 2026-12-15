@@ -19,7 +19,6 @@ pub const BLUE_BG: Color32 = Color32::from_rgb(0xea, 0xf3, 0xfb);
 pub const BLUE_INK: Color32 = Color32::from_rgb(0x0a, 0x5a, 0x9e);
 pub const RED: Color32 = Color32::from_rgb(0xe5, 0x38, 0x3b);
 pub const RED_DARK: Color32 = Color32::from_rgb(0xc9, 0x2a, 0x2d);
-pub const ORANGE: Color32 = Color32::from_rgb(0xe0, 0x70, 0x00);
 pub const WARN_INK: Color32 = Color32::from_rgb(0xb8, 0x54, 0x00);
 pub const YELLOW: Color32 = Color32::from_rgb(0xe0, 0xa8, 0x00);
 pub const YELLOW_BG: Color32 = Color32::from_rgb(0xff, 0xf6, 0xd6);
@@ -225,7 +224,7 @@ pub fn list_row(ui: &mut Ui, click: bool, add: impl FnOnce(&mut Ui)) -> Response
     if click { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
-/// A coloured 8 × 8 dot that marks a kind of edit or a seam.
+/// A coloured 8 × 8 dot that marks a kind of edit.
 pub fn dot(ui: &mut Ui, color: Color32, round: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
     ui.painter().rect_filled(rect, if round { 4 } else { 2 }, color);

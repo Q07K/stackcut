@@ -20,7 +20,6 @@ const PAGE_INSET: f32 = 24.0;
 pub const BLUE: Color32 = Color32::from_rgb(0x0a, 0x6f, 0xc2);
 pub const RED: Color32 = Color32::from_rgb(0xe5, 0x38, 0x3b);
 const MAGENTA: Color32 = Color32::from_rgb(0xc0, 0x26, 0xb0);
-const ORANGE: Color32 = Color32::from_rgb(0xe0, 0x70, 0x00);
 const YELLOW: Color32 = Color32::from_rgb(0xff, 0xc4, 0x00);
 const CANVAS_BG: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xeb);
 const WEAK: Color32 = Color32::from_rgb(0x6e, 0x73, 0x7b);
@@ -338,12 +337,6 @@ impl Editor {
         }
         self.set_crop(x0, x1);
         Some((x0, x1))
-    }
-
-    pub fn jump_to(&mut self, row: u32) {
-        self.playhead = row.min(self.height());
-        self.scroll_y = row as f64 - self.canvas_rows * 0.3;
-        self.clamp_scroll();
     }
 
     pub fn set_zoom(&mut self, z: f32, anchor_row: Option<f64>) {
@@ -741,22 +734,6 @@ impl Editor {
                 }
             }
         }
-        // Stitch seams that deserve a look.
-        if let Some(st) = &self.doc.stitch {
-            for &(seam, conf) in &st.seams {
-                let amb = st.ambiguous.contains(&seam);
-                if conf >= 0.9 && !amb {
-                    continue;
-                }
-                if let Some(out) = self.doc.edl.output_row_of(0, seam) {
-                    let y = self.y_screen(canvas, s, out as f64);
-                    if y >= canvas.top() && y <= canvas.bottom() {
-                        dashed_hline(painter, canvas.left(), canvas.right(), y, ORANGE);
-                        pill(painter, pos2(canvas.right() - 12.0, y), Align2::RIGHT_CENTER, "이음매 확인".into(), Color32::WHITE, ORANGE, None);
-                    }
-                }
-            }
-        }
         // Selection.
         if let Some((a, b)) = self.selection() {
             let r = Rect::from_x_y_ranges(canvas.x_range(), self.y_screen(canvas, s, a as f64)..=self.y_screen(canvas, s, b as f64));
@@ -1009,14 +986,6 @@ fn pill(painter: &egui::Painter, pos: Pos2, align: Align2, text: String, fg: Col
     r
 }
 
-fn dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, c: Color32) {
-    let mut x = x0;
-    while x < x1 {
-        painter.line_segment([pos2(x, y), pos2((x + 8.0).min(x1), y)], Stroke::new(1.5, c));
-        x += 14.0;
-    }
-}
-
 pub fn fmt_int(v: u64) -> String {
     let s = v.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -1032,9 +1001,9 @@ pub fn fmt_int(v: u64) -> String {
 /// History label for a side crop.
 fn crop_label(x0: u32, x1: u32, full: u32) -> String {
     if x0 == 0 && x1 >= full {
-        "양옆 자르기 없앰".into()
+        "좌우 자르기 없앰".into()
     } else {
-        format!("양옆 자름 · 왼쪽 {} · 오른쪽 {} px", fmt_int(x0 as u64), fmt_int(full.saturating_sub(x1) as u64))
+        format!("좌우 자름 · 왼쪽 {} · 오른쪽 {} px", fmt_int(x0 as u64), fmt_int(full.saturating_sub(x1) as u64))
     }
 }
 
@@ -1111,10 +1080,10 @@ mod tests {
         ed.set_crop_gesture(10, 100);
         ed.set_crop_gesture(12, 90);
         ed.end_crop_gesture();
-        assert_eq!(ed.undo_labels(), vec!["양옆 자름 · 왼쪽 12 · 오른쪽 10 px", "48 px 공백 · 1,000행", "640 px 잘라냄 · 100행"]);
+        assert_eq!(ed.undo_labels(), vec!["좌우 자름 · 왼쪽 12 · 오른쪽 10 px", "48 px 공백 · 1,000행", "640 px 잘라냄 · 100행"]);
         ed.undo_steps(2);
         assert_eq!(ed.undo_labels(), vec!["640 px 잘라냄 · 100행"]);
-        assert_eq!(ed.redo_labels(), vec!["48 px 공백 · 1,000행", "양옆 자름 · 왼쪽 12 · 오른쪽 10 px"]);
+        assert_eq!(ed.redo_labels(), vec!["48 px 공백 · 1,000행", "좌우 자름 · 왼쪽 12 · 오른쪽 10 px"]);
         assert_eq!(ed.height(), 5000 - 640);
         ed.redo_steps(2);
         assert_eq!(ed.crop_bounds(), (12, 90));
@@ -1137,7 +1106,7 @@ mod tests {
         ed.blank_height = 40;
         ed.insert_blank();
         ed.nudge_crop(3);
-        assert_eq!(ed.undo_labels(), vec!["양옆 자름 · 왼쪽 13 · 오른쪽 0 px", "40 px 공백 · 500행", "양옆 자름 · 왼쪽 10 · 오른쪽 0 px"]);
+        assert_eq!(ed.undo_labels(), vec!["좌우 자름 · 왼쪽 13 · 오른쪽 0 px", "40 px 공백 · 500행", "좌우 자름 · 왼쪽 10 · 오른쪽 0 px"]);
 
         // undo, then nudge: the new nudge is its own step and undoes cleanly.
         ed.undo();
@@ -1146,7 +1115,7 @@ mod tests {
         assert_eq!(ed.undo_labels().len(), 3);
         ed.undo();
         assert_eq!(ed.crop_bounds(), (10, 100));
-        assert_eq!(ed.undo_labels(), vec!["40 px 공백 · 500행", "양옆 자름 · 왼쪽 10 · 오른쪽 0 px"]);
+        assert_eq!(ed.undo_labels(), vec!["40 px 공백 · 500행", "좌우 자름 · 왼쪽 10 · 오른쪽 0 px"]);
 
         // Leaving crop mode ends the run: nudges before and after are two steps.
         ed.nudge_crop(1);

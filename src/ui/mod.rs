@@ -14,12 +14,11 @@ use egui::{Color32, Margin, RichText};
 
 use crate::capture::{self, CaptureOptions};
 use crate::export::{self, Compression, ExportOptions, ExportReport, Format};
-use crate::project::{self, Document, Source, StitchSummary};
-use crate::stitch::{self, StitchParams};
+use crate::project::{self, Document, Source};
 use crate::store::RowSource;
 use editor::{Action, CropEdge, Editor, fmt_int};
 use tiles::TileCache;
-use widgets::{BG, BLUE, BLUE_BG, BLUE_INK, BORDER, DIVIDER, INK, Kind, ORANGE, RED, TEXT, WARN_INK, WEAK, YELLOW, YELLOW_BG, YELLOW_INK};
+use widgets::{BG, BLUE, BLUE_BG, BLUE_INK, BORDER, DIVIDER, INK, Kind, RED, TEXT, WARN_INK, WEAK, YELLOW, YELLOW_BG, YELLOW_INK};
 
 pub const APP_TITLE: &str = "스크롤 캡처";
 
@@ -285,34 +284,26 @@ impl App {
                 Ok(r) => r,
                 Err(e) => return JobResult::Failed("캡처하지 못했습니다".into(), format!("{e:#}")),
             };
-            if result.frames.is_empty() {
+            let frames = result.joiner.frames();
+            if frames == 0 {
                 return JobResult::Failed("캡처된 화면이 없습니다".into(), String::new());
             }
             let mut notes = Vec::new();
             if result.cancelled {
-                notes.push(format!("캡처를 중간에 멈췄습니다. 받은 {}장만 이어 붙였습니다.", result.frames.len()));
+                notes.push(format!("캡처를 중간에 멈췄습니다. 받은 {frames}장만 이어 붙였습니다."));
             }
-            if !result.unstable.is_empty() {
-                notes.push(format!("{}장은 화면이 계속 움직여서 안정되기 전에 찍혔습니다.", result.unstable.len()));
+            if result.too_tall {
+                notes.push("페이지가 너무 길어서 1,000,000 px에서 멈췄습니다.".into());
             }
             set(0.6, "이어 붙이는 중".into());
-            let params = StitchParams { shift_hints: result.shift_hints.clone(), ignore_right: None };
-            let (store, report) = match stitch::stitch(&result.frames, &params) {
+            let (store, _) = match result.joiner.finish() {
                 Ok(v) => v,
                 Err(e) => return JobResult::Failed("이어 붙이지 못했습니다".into(), format!("{e:#}")),
             };
-            let weak = report.weak_seams(0.9).len();
-            if weak > 0 {
-                notes.push(format!("확인이 필요한 이음매가 {weak}곳 있습니다. 오른쪽 목록에서 확인하세요."));
-            }
             let folder = out_dir.join(project::capture_folder_name());
             set(0.8, format!("저장 중: {}", folder.display()));
-            if let Err(e) = project::save_frames(&result.frames, &result.shift_hints, &folder) {
-                return JobResult::Failed("원본 프레임을 저장하지 못했습니다".into(), format!("{e:#}"));
-            }
             let source = Source { name: result.target.title.clone(), notes: Vec::new() };
             let mut doc = Document::new(vec![Arc::new(store)], vec![source]);
-            doc.stitch = Some(StitchSummary::from_report(&report, result.frames.len()));
             if let Err(e) = doc.save_project(&folder) {
                 return JobResult::Failed("프로젝트를 저장하지 못했습니다".into(), format!("{e:#}"));
             }
@@ -585,7 +576,6 @@ impl App {
             });
         });
 
-        let mut jump = None;
         let side = egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 16)).stroke(egui::Stroke::new(1.0, BORDER));
         egui::Panel::right("side").frame(side).resizable(false).exact_size(280.0).show(ui, |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -593,13 +583,10 @@ impl App {
                     self.show_keys = !self.show_keys;
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| side_panel(ui, ed, &mut jump));
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| side_panel(ui, ed));
                 });
             });
         });
-        if let Some(j) = jump {
-            ed.jump_to(j);
-        }
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ed.show_canvas(ui, &mut self.tiles);
@@ -794,9 +781,9 @@ const KEYS: &[(&str, &str)] = &[
     ("Delete", "구간 자르기"),
     ("Esc", "선택 취소"),
     ("B", "공백 넣기 (우클릭으로 높이·색)"),
-    ("C", "양옆 자르기 (노란 선 드래그, ←→, Tab, Enter)"),
+    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter)"),
     ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
-    ("Ctrl+0 · Ctrl+1", "좌우 여백 맞춤 · 100%"),
+    ("Ctrl+0 · Ctrl+1", "가로폭을 창에 맞춤 · 100%"),
     ("Ctrl+S", "저장"),
     ("Ctrl+Shift+S", "내보내기"),
 ];
@@ -923,7 +910,7 @@ fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             widgets::dot(ui, YELLOW, false);
-            ui.label(RichText::new("양옆 자르기").font(widgets::semibold(13.0)).color(YELLOW_INK));
+            ui.label(RichText::new("좌우 여백 자르기").font(widgets::semibold(13.0)).color(YELLOW_INK));
         });
     })
     .response
@@ -960,7 +947,7 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
                 ed.set_crop_mode(false);
             }
             let full = ed.full_width();
-            if widgets::button(ui, Kind::Secondary, "원래 폭", 32.0, ed.doc.edl.crop_x.is_some()).on_hover_text("양옆 자르기를 없앱니다").clicked() {
+            if widgets::button(ui, Kind::Secondary, "원래 폭", 32.0, ed.doc.edl.crop_x.is_some()).on_hover_text("좌우 여백 자르기를 없앱니다").clicked() {
                 ed.set_crop(0, full);
             }
             if widgets::button(ui, Kind::Tool, "여백 자동 찾기", 32.0, true).on_hover_text("양옆에 위아래 끝까지 같은 색인 여백이 있으면 그만큼 자릅니다").clicked() {
@@ -981,8 +968,8 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             }
         }
         widgets::vsep(ui, 4.0);
-        if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 (Ctrl+0): 가로폭을 창에 맞춥니다").clicked() {
-            ed.fit_width();
+        if !ed.crop_mode && widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
+            ed.set_crop_mode(true);
         }
         widgets::tray(ui, 120.0, |ui| {
             if widgets::icon_button(ui, "−", 28.0, true).on_hover_text("축소 (Ctrl+−)").clicked() {
@@ -1035,37 +1022,9 @@ fn selection_chip(ui: &mut egui::Ui, ed: &mut Editor, rows: u32) {
     }
 }
 
-/// Seams to check and where the image came from.
-fn side_panel(ui: &mut egui::Ui, ed: &Editor, jump: &mut Option<u32>) {
+/// Where the image came from.
+fn side_panel(ui: &mut egui::Ui, ed: &Editor) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    if let Some(st) = &ed.doc.stitch {
-        let weak: Vec<(u32, f32, bool)> = st
-            .seams
-            .iter()
-            .filter_map(|&(seam, conf)| {
-                let amb = st.ambiguous.contains(&seam);
-                (conf < 0.9 || amb).then_some((seam, conf, amb))
-            })
-            .collect();
-        if !weak.is_empty() {
-            widgets::section_title(ui, &format!("확인할 이음매 {}", weak.len()));
-            for (seam, conf, amb) in weak {
-                let out = ed.doc.edl.output_row_of(0, seam);
-                let row = widgets::list_row(ui, out.is_some(), |ui| {
-                    widgets::dot(ui, ORANGE, true);
-                    ui.label(RichText::new(out.map(|o| format!("{}행", fmt_int(o as u64))).unwrap_or_else(|| "잘려 나감".into())).color(INK));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(if amb { "반복 무늬".to_string() } else { format!("일치 {:.0}%", conf * 100.0) }).color(WEAK));
-                    });
-                });
-                let why = if amb { "반복 무늬라 위치가 여러 곳에 맞습니다" } else { "겹치는 부분이 적거나 다릅니다" };
-                if row.on_hover_text(format!("{why}. 확대해서 겹친 줄이 있으면 구간을 자르세요.")).clicked() {
-                    *jump = out;
-                }
-            }
-            ui.add_space(20.0);
-        }
-    }
     widgets::section_title(ui, "원본");
     for (i, s) in ed.doc.sources.iter().enumerate() {
         let st = &ed.doc.stores[i];
@@ -1073,10 +1032,7 @@ fn side_panel(ui: &mut egui::Ui, ed: &Editor, jump: &mut Option<u32>) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(egui::Label::new(RichText::new(&s.name).color(INK)).truncate());
-                let mut info = format!("{} × {} px", fmt_int(st.width() as u64), fmt_int(st.height() as u64));
-                if let Some(stitch) = ed.doc.stitch.as_ref().filter(|_| ed.doc.sources.len() == 1) {
-                    info.push_str(&format!(" · 프레임 {}장", stitch.frames));
-                }
+                let info = format!("{} × {} px", fmt_int(st.width() as u64), fmt_int(st.height() as u64));
                 ui.label(RichText::new(info).color(WEAK));
                 for n in &s.notes {
                     ui.add(egui::Label::new(RichText::new(n).color(WARN_INK)).wrap());

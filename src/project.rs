@@ -5,9 +5,8 @@
 //!
 //! ```text
 //! 캡처_2026-12-15_143012/
-//!   project.json      edit list, source list, stitch report
-//!   source_0.png      stitched (or imported) image, lossless
-//!   frames/0001.png   original captured frames, untouched
+//!   project.json      edit list, source list
+//!   source_0.png      captured (or imported) image, lossless
 //! ```
 
 use std::fs::File;
@@ -21,11 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::edl::{EditedView, Edl};
 use crate::export::{self, Compression};
-use crate::stitch::StitchReport;
 use crate::store::{RowSource, RowStore};
 
 pub const PROJECT_FILE: &str = "project.json";
-pub const HINTS_FILE: &str = "hints.json";
 
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -41,31 +38,6 @@ pub struct Document {
     pub edl: Edl,
     /// Project folder, once saved or opened.
     pub folder: Option<PathBuf>,
-    pub stitch: Option<StitchSummary>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StitchSummary {
-    pub frames: usize,
-    pub top_band: u32,
-    pub bottom_band: u32,
-    pub crop_right: u32,
-    /// Output row of each seam in the stitched source, with its confidence.
-    pub seams: Vec<(u32, f32)>,
-    pub ambiguous: Vec<u32>,
-}
-
-impl StitchSummary {
-    pub fn from_report(r: &StitchReport, frames: usize) -> Self {
-        Self {
-            frames,
-            top_band: r.top_band,
-            bottom_band: r.bottom_band,
-            crop_right: r.crop_right,
-            seams: r.seams.iter().zip(&r.pairs).map(|(&y, p)| (y, p.confidence)).collect(),
-            ambiguous: r.seams.iter().zip(&r.pairs).filter(|(_, p)| p.ambiguous).map(|(&y, _)| y).collect(),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,8 +46,6 @@ struct ProjectFile {
     app: String,
     sources: Vec<SourceEntry>,
     edl: Edl,
-    #[serde(default)]
-    stitch: Option<StitchSummary>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,7 +61,7 @@ struct SourceEntry {
 impl Document {
     pub fn new(stores: Vec<Arc<RowStore>>, sources: Vec<Source>) -> Self {
         let heights: Vec<u32> = stores.iter().map(|s| s.height()).collect();
-        Self { edl: Edl::identity(&heights), stores, sources, folder: None, stitch: None }
+        Self { edl: Edl::identity(&heights), stores, sources, folder: None }
     }
 
     pub fn source_heights(&self) -> Vec<u32> {
@@ -140,7 +110,7 @@ impl Document {
             stores.push(Arc::new(store));
             sources.push(Source { name: s.name.clone(), notes });
         }
-        let mut doc = Self { stores, sources, edl: pf.edl, folder: Some(folder.to_path_buf()), stitch: pf.stitch };
+        let mut doc = Self { stores, sources, edl: pf.edl, folder: Some(folder.to_path_buf()) };
         doc.validate_edl()?;
         Ok(doc)
     }
@@ -185,7 +155,6 @@ impl Document {
             app: format!("scrollcap {}", env!("CARGO_PKG_VERSION")),
             sources: entries,
             edl: self.edl.clone(),
-            stitch: self.stitch.clone(),
         };
         let tmp = folder.join("project.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&pf)?).context("writing project.json")?;
@@ -307,48 +276,6 @@ fn local_timestamp() -> String {
         let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         format!("{s}")
     }
-}
-
-/// Saves raw frames (lossless PNG) into `folder/frames/`, plus the scroll distances the capture
-/// measured between them (`frames/hints.json`) so the frames can be stitched again later.
-pub fn save_frames(frames: &[image::RgbaImage], hints: &[Option<u32>], folder: &Path) -> Result<()> {
-    let dir = folder.join("frames");
-    std::fs::create_dir_all(&dir)?;
-    if !hints.is_empty() {
-        std::fs::write(dir.join(HINTS_FILE), serde_json::to_string(&serde_json::json!({ "measured": hints }))?)?;
-    }
-    use rayon::prelude::*;
-    frames.par_iter().enumerate().try_for_each(|(i, f)| -> Result<()> {
-        let path = dir.join(format!("{:04}.png", i + 1));
-        let never = AtomicBool::new(false);
-        export::png::write_png(f, &path, Compression::Fast, &|_| {}, &never)
-            .with_context(|| format!("writing {}", path.display()))
-    })
-}
-
-/// Scroll hints saved next to the frames (empty if none).
-pub fn load_hints(frames_dir: &Path) -> Vec<Option<u32>> {
-    // v0.1 wrote a bare array of distances estimated from wheel notches, which were often
-    // wrong; only distances the capture measured are used.
-    #[derive(serde::Deserialize)]
-    struct Saved {
-        measured: Vec<Option<u32>>,
-    }
-    std::fs::read_to_string(frames_dir.join(HINTS_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Saved>(&t).ok())
-        .map(|s| s.measured)
-        .unwrap_or_default()
-}
-
-/// Loads `folder/frames/*.png` in name order (to re-stitch a saved capture).
-pub fn load_frames(folder: &Path) -> Result<Vec<image::RgbaImage>> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(folder.join("frames"))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")))
-        .collect();
-    files.sort();
-    files.iter().map(|p| Ok(image::open(p)?.to_rgba8())).collect()
 }
 
 #[cfg(test)]

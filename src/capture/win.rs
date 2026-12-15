@@ -25,8 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetCursorPos, SetForegroundWindow,
-    ShowWindow,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWHEELSCROLLLINES, SW_RESTORE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursorPos, SetForegroundWindow, ShowWindow,
+    SystemParametersInfoW,
 };
 use windows::core::BOOL;
 
@@ -522,6 +523,16 @@ pub fn send_wheel_up(notches: u32) -> Result<()> {
         },
     };
     send_inputs(&[input])
+}
+
+/// Lines one wheel notch scrolls (Windows mouse setting). None when set to a page per notch.
+pub fn wheel_scroll_lines() -> Option<u32> {
+    let mut lines = 0u32;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one UINT to the pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    (ok.is_ok() && lines > 0 && lines != u32::MAX).then_some(lines)
 }
 
 /// True while Esc is held down (high bit of GetAsyncKeyState).

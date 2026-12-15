@@ -7,7 +7,7 @@
 //! * The scroll/settle/end-detection loop is platform independent ([`logic`]).
 
 mod gdi;
-mod logic;
+pub(crate) mod logic;
 mod win;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,28 +37,15 @@ pub struct TargetWindow {
 pub struct CaptureOptions {
     /// Wait before the first frame, so the user can let go of the mouse.
     pub start_delay_ms: u32,
-    /// Most wheel notches per step; None = no limit. Each step is sized from the scroll
-    /// distance measured on the previous one.
-    pub wheel_notches: Option<u32>,
-    /// Gap between the two frames compared to decide the screen has settled.
-    pub settle_interval_ms: u32,
-    /// Give up waiting for a settled screen after this long and take the frame anyway.
-    pub settle_timeout_ms: u32,
-    pub max_frames: u32,
-    /// Press Home before starting.
+    /// Stop once the captured page is this tall (for pages that never end).
+    pub max_height: u32,
+    /// Go to the top of the page before starting.
     pub scroll_to_top: bool,
 }
 
 impl Default for CaptureOptions {
     fn default() -> Self {
-        Self {
-            start_delay_ms: 600,
-            wheel_notches: None,
-            settle_interval_ms: 120,
-            settle_timeout_ms: 3000,
-            max_frames: 300,
-            scroll_to_top: true,
-        }
+        Self { start_delay_ms: 600, max_height: 1_000_000, scroll_to_top: true }
     }
 }
 
@@ -71,13 +58,11 @@ pub enum Progress {
 
 pub struct CaptureResult {
     pub target: TargetWindow,
-    /// Settled frames of the content area, top of page first, physical pixels.
-    pub frames: Vec<image::RgbaImage>,
-    /// Indices of frames taken after the settle timeout ran out.
-    pub unstable: Vec<usize>,
-    /// Scroll distance between consecutive frames, measured on the frames (frames.len() - 1 entries).
-    pub shift_hints: Vec<Option<u32>>,
+    /// The frames taken, each at its place on the page; `finish` joins them.
+    pub joiner: crate::stitch::Joiner,
     pub cancelled: bool,
+    /// Stopped because the page went on past `CaptureOptions::max_height`.
+    pub too_tall: bool,
 }
 
 /// Finds the frontmost visible Chrome (or Edge) window, excluding this process's windows.
@@ -165,15 +150,6 @@ impl logic::Backend for WinBackend<'_> {
         Ok(true)
     }
 
-    fn wheel_up(&mut self, notches: u32) -> Result<bool> {
-        if !win::is_target_foreground(self.stop.hwnd) {
-            self.stop.focus_lost = true;
-            return Ok(false);
-        }
-        win::send_wheel_up(notches)?;
-        Ok(true)
-    }
-
     fn should_stop(&mut self) -> bool {
         self.stop.poll()
     }
@@ -188,7 +164,7 @@ impl logic::Backend for WinBackend<'_> {
 }
 
 /// Scrolls `target` from top to bottom with mouse-wheel input, capturing settled frames.
-/// Stops at the end of the page, at `max_frames`, when Esc is pressed, or when `cancel` is set.
+/// Stops at the end of the page, at `max_height`, when Esc is pressed, or when `cancel` is set.
 pub fn capture_scrolling(
     target: &TargetWindow,
     opts: &CaptureOptions,
@@ -231,18 +207,12 @@ pub fn capture_scrolling(
     let (width, height) = ((r - l).max(0) as u32, (b - t).max(0) as u32);
     progress(Progress::Started { title: target.title.clone(), width, height });
 
-    let finish = |target: TargetWindow, out: logic::LoopOutcome| {
-        progress(Progress::Finished { frames: out.frames.len(), cancelled: out.cancelled });
-        CaptureResult {
-            target,
-            frames: out.frames,
-            unstable: out.unstable,
-            shift_hints: out.shift_hints,
-            cancelled: out.cancelled,
-        }
+    let finish = |target: TargetWindow, out: logic::LoopOutcome, joiner: crate::stitch::Joiner| {
+        progress(Progress::Finished { frames: joiner.frames(), cancelled: out.cancelled });
+        CaptureResult { target, joiner, cancelled: out.cancelled, too_tall: out.too_tall }
     };
     if interrupted {
-        return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }));
+        return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }, Default::default()));
     }
     if width == 0 || height == 0 {
         bail!("the browser content area is empty: {:?}", target.content_rect);
@@ -254,54 +224,50 @@ pub fn capture_scrolling(
 
     if opts.scroll_to_top {
         if !win::is_target_foreground(hwnd) {
-            return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }));
+            return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }, Default::default()));
         }
         win::send_key(VK_HOME, true).context("sending Home failed")?;
-        if stop.wait(opts.settle_interval_ms.max(300)) {
-            return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }));
+        if stop.wait(300) {
+            return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }, Default::default()));
         }
-        // Home does nothing when the address bar (not the page) has keyboard focus, so
-        // also wheel up until the screen stops changing. Wheel input goes to the page
-        // under the cursor whatever has focus.
+        // Home does nothing when the address bar (not the page) has keyboard focus, so also
+        // wheel up until the screen stops changing; wheel input goes to the page under the
+        // cursor whatever has focus.
         let mut grabber = gdi::Grabber::new(target.content_rect)?;
         let mut prev = grabber.grab()?;
-        let mut unchanged = 0;
-        for _ in 0..400 {
+        for _ in 0..50 {
             if !win::is_target_foreground(hwnd) || stop.poll() {
-                return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }));
+                return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }, Default::default()));
             }
             win::send_wheel_up(logic::MAX_NOTCHES)?;
-            if stop.wait(opts.settle_interval_ms.max(120)) {
-                return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }));
+            if stop.wait(150) {
+                return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }, Default::default()));
             }
             let cur = grabber.grab()?;
-            if logic::frames_equal(&cur, &prev) {
-                unchanged += 1;
-                if unchanged >= 2 {
-                    break;
-                }
-            } else {
-                unchanged = 0;
+            if logic::looks_same(&prev, &cur) {
+                break;
             }
             prev = cur;
         }
     }
 
-    let params = logic::LoopParams {
-        max_notches: opts.wheel_notches.unwrap_or(logic::MAX_NOTCHES),
-        settle_interval_ms: opts.settle_interval_ms,
-        settle_timeout_ms: opts.settle_timeout_ms,
-        max_frames: opts.max_frames,
-    };
+    // Chrome and Edge scroll 100/3 CSS px per wheel line; Windows says how many lines a notch
+    // is. Page zoom and other browsers change it, so this only sizes the first step: the loop
+    // measures the real distance.
+    let predicted = win::wheel_scroll_lines().map(|lines| lines as f32 * 100.0 / 3.0 * target.dpi_scale);
+    let params = logic::LoopParams { predicted_px_per_notch: predicted, max_height: opts.max_height };
     let mut backend = WinBackend {
         grabber: gdi::Grabber::new(target.content_rect)?,
         stop,
         start: Instant::now(),
     };
-    let out = logic::run_loop(&mut backend, &params, &crate::stitch::measure_movement, &mut |index| {
-        progress(Progress::Frame { index })
+    let mut joiner = crate::stitch::Joiner::new();
+    let out = logic::run_loop(&mut backend, &params, &mut |frame, at| {
+        joiner.push(frame.clone(), at)?;
+        progress(Progress::Frame { index: joiner.frames() - 1 });
+        Ok(())
     })?;
-    Ok(finish(target, out))
+    Ok(finish(target, out, joiner))
 }
 
 #[cfg(test)]
