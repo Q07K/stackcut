@@ -65,6 +65,8 @@ pub struct Editor {
     drag_anchor: Option<u32>,
     pub blank_height: u32,
     pub blank_color: Color32,
+    /// Picking the blank colour from the image: the next click on the canvas takes its colour.
+    pub eyedropper: bool,
     fit_pending: bool,
     pub dirty: bool,
     hover_row: Option<u32>,
@@ -93,6 +95,7 @@ impl Editor {
             drag_anchor: None,
             blank_height: 40,
             blank_color: Color32::WHITE,
+            eyedropper: false,
             fit_pending: true,
             dirty: false,
             hover_row: None,
@@ -339,13 +342,30 @@ impl Editor {
         Some((x0, x1))
     }
 
-    pub fn set_zoom(&mut self, z: f32, anchor_row: Option<f64>) {
+/// Zooms to `z`, keeping the image point at `at` where it is on screen. `at` is a place on
+    /// the canvas as fractions of its width and height (None: the middle).
+/// The colour of the shown image at `row`, `col` (a column of what is shown, after the side crop).
+    pub fn color_at(&self, row: u32, col: u32) -> Option<Color32> {
+        let view = self.doc.view();
+        if row >= view.height() || col >= view.width() {
+            return None;
+        }
+        let mut buf = vec![0u8; view.width() as usize * 4];
+        view.read_row(row, &mut buf);
+        let p = &buf[col as usize * 4..][..4];
+        Some(Color32::from_rgb(p[0], p[1], p[2]))
+    }
+
+    pub fn set_zoom(&mut self, z: f32, at: Option<(f64, f64)>) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
-        let anchor = anchor_row.unwrap_or(self.scroll_y + self.canvas_rows / 2.0);
-        let frac = (anchor - self.scroll_y) / self.canvas_rows.max(1.0);
-        self.canvas_rows *= (self.zoom / z) as f64;
+        let (fx, fy) = at.unwrap_or((0.5, 0.5));
+        let cols = self.canvas_w_px as f64 / self.zoom as f64;
+        let (row, col) = (self.scroll_y + fy * self.canvas_rows, self.scroll_x + fx * cols);
+        let k = (self.zoom / z) as f64;
+        self.canvas_rows *= k;
         self.zoom = z;
-        self.scroll_y = anchor - frac * self.canvas_rows;
+        self.scroll_y = row - fy * self.canvas_rows;
+        self.scroll_x = col - fx * cols * k;
         self.clamp_scroll();
     }
 
@@ -398,7 +418,8 @@ impl Editor {
                 self.fit_width();
             }
             if i.consume_key(cmd, Key::Num1) {
-                self.set_zoom(1.0, Some(self.playhead as f64));
+                let fy = (self.playhead as f64 - self.scroll_y) / self.canvas_rows.max(1.0);
+                self.set_zoom(1.0, Some((0.5, fy.clamp(0.0, 1.0))));
             }
             if i.consume_key(cmd, Key::Equals) || i.consume_key(cmd, Key::Plus) {
                 self.zoom_step(true);
@@ -430,12 +451,6 @@ impl Editor {
             if i.key_pressed(Key::PageDown) {
                 self.scroll_y += self.canvas_rows * 0.9;
             }
-            if i.key_pressed(Key::I) && i.modifiers.is_none() {
-                self.in_pt = Some(self.playhead);
-            }
-            if i.key_pressed(Key::O) && i.modifiers.is_none() {
-                self.out_pt = Some(self.playhead);
-            }
             if i.key_pressed(Key::C) && i.modifiers.is_none() {
                 self.set_crop_mode(!self.crop_mode);
             } else if self.crop_mode {
@@ -455,8 +470,12 @@ impl Editor {
                     self.set_crop_mode(false);
                 }
             } else if i.key_pressed(Key::Escape) {
-                self.in_pt = None;
-                self.out_pt = None;
+                if self.eyedropper {
+                    self.eyedropper = false;
+                } else {
+                    self.in_pt = None;
+                    self.out_pt = None;
+                }
             }
             if (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) || i.key_pressed(Key::X)) && !i.modifiers.ctrl {
                 self.cut_selection();
@@ -510,8 +529,8 @@ impl Editor {
         if resp.hovered() {
             let (scroll, zoom_delta, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
             if zoom_delta != 1.0 {
-                let anchor = pointer.map(|p| row_at(p.y, self.scroll_y));
-                self.set_zoom(self.zoom * zoom_delta, anchor);
+                let at = pointer.map(|p| (((p.x - canvas.left()) / canvas.width()) as f64, ((p.y - canvas.top()) / canvas.height()) as f64));
+                self.set_zoom(self.zoom * zoom_delta, at);
             } else if scroll != Vec2::ZERO {
                 self.scroll_y -= (scroll.y / s) as f64;
                 self.scroll_x -= (scroll.x / s) as f64;
@@ -519,8 +538,36 @@ impl Editor {
             }
         }
         let s = self.zoom / ppp;
+        // Image pixel under a screen point (row, column of what is shown).
+        let pixel_at = |p: Pos2, scroll_x: f64, scroll_y: f64| {
+            let (row, col) = (row_at(p.y, scroll_y).floor(), (scroll_x + (p.x - canvas.left()) as f64 / s as f64).floor());
+            (row >= 0.0 && col >= 0.0).then_some((row as u32, col as u32))
+        };
+        let mut picked = false;
+        if self.eyedropper && !self.crop_mode {
+            if let Some(p) = resp.hover_pos() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                if let Some(c) = pixel_at(p, self.scroll_x, self.scroll_y).and_then(|(r, c)| self.color_at(r, c)) {
+                    // The colour under the pointer, next to it.
+                    let at = p + Vec2::new(16.0, 16.0);
+                    ui.painter().circle(at + Vec2::splat(10.0), 10.0, c, Stroke::new(2.0, Color32::WHITE));
+                    ui.painter().circle_stroke(at + Vec2::splat(10.0), 11.0, Stroke::new(1.0, Color32::from_gray(120)));
+                }
+            }
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                if let Some(c) = pixel_at(p, self.scroll_x, self.scroll_y).and_then(|(r, c)| self.color_at(r, c)) {
+                    self.blank_color = c;
+                }
+                self.eyedropper = false;
+                picked = true;
+            }
+        }
         if self.crop_mode {
             self.crop_mouse(ui, &resp, canvas, s);
+        } else if self.eyedropper || picked {
+            // The click picks a colour, nothing else.
         } else if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let b = boundary(p.y, self.scroll_y);
@@ -530,7 +577,7 @@ impl Editor {
                 self.playhead = b;
             }
         }
-        if !self.crop_mode && resp.dragged_by(egui::PointerButton::Primary) {
+        if !self.crop_mode && !self.eyedropper && !picked && resp.dragged_by(egui::PointerButton::Primary) {
             if let (Some(a), Some(p)) = (self.drag_anchor, resp.interact_pointer_pos()) {
                 // Auto-scroll near the edges.
                 if p.y < canvas.top() + 12.0 {
@@ -554,7 +601,7 @@ impl Editor {
             self.scroll_x -= (d.x / s) as f64;
             self.clamp_scroll();
         }
-        if !self.crop_mode && resp.clicked() {
+        if !self.crop_mode && !picked && resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 self.playhead = boundary(p.y, self.scroll_y);
                 self.in_pt = None;
@@ -578,9 +625,6 @@ impl Editor {
         };
         paint_document(&painter, ui.ctx(), tiles, &self.doc, self.shown_x(), &view);
 
-        if self.zoom >= 8.0 {
-            self.paint_pixel_grid(&painter, canvas, s);
-        }
         self.paint_overlays(&painter, canvas, s);
         if self.crop_mode {
             self.paint_crop(&painter, canvas, s);
@@ -700,26 +744,6 @@ impl Editor {
 
     fn y_screen(&self, canvas: Rect, s: f32, row: f64) -> f32 {
         canvas.top() + ((row - self.scroll_y) * s as f64) as f32
-    }
-
-    fn paint_pixel_grid(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
-        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 70));
-        let r0 = self.scroll_y.floor().max(0.0) as u32;
-        let r1 = ((self.scroll_y + self.canvas_rows).ceil() as u32).min(self.height());
-        let x_left = canvas.left() + ((0.0 - self.scroll_x) * s as f64) as f32;
-        let x_right = x_left + self.shown_width() as f32 * s;
-        for r in r0..=r1 {
-            let y = self.y_screen(canvas, s, r as f64);
-            painter.line_segment([pos2(x_left.max(canvas.left()), y), pos2(x_right.min(canvas.right()), y)], stroke);
-        }
-        let c0 = self.scroll_x.floor().max(0.0) as u32;
-        let c1 = ((self.scroll_x + canvas.width() as f64 / s as f64).ceil() as u32).min(self.shown_width());
-        let y_top = self.y_screen(canvas, s, 0.0).max(canvas.top());
-        let y_bot = self.y_screen(canvas, s, self.height() as f64).min(canvas.bottom());
-        for c in c0..=c1 {
-            let x = canvas.left() + ((c as f64 - self.scroll_x) * s as f64) as f32;
-            painter.line_segment([pos2(x, y_top), pos2(x, y_bot)], stroke);
-        }
     }
 
     fn paint_overlays(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
@@ -1010,6 +1034,42 @@ fn crop_label(x0: u32, x1: u32, full: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wide_editor() -> Editor {
+        let img = image::RgbaImage::from_fn(4000, 5000, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 7, 255]));
+        let store = std::sync::Arc::new(crate::store::RowStore::from_rgba(&img).unwrap());
+        let doc = Document::new(vec![store], vec![crate::project::Source { name: "t".into(), notes: vec![] }]);
+        let mut ed = Editor::new(doc);
+        ed.zoom = 1.0;
+        ed.canvas_w_px = 1000.0;
+        ed.canvas_rows = 800.0;
+        ed.scroll_x = 1000.0;
+        ed.scroll_y = 2000.0;
+        ed
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_mouse() {
+        let mut ed = wide_editor();
+        // The mouse at 30% across, 60% down: image column 1300, row 2480.
+        ed.set_zoom(2.0, Some((0.3, 0.6)));
+        let cols = ed.canvas_w_px as f64 / ed.zoom as f64;
+        assert!((ed.scroll_x + 0.3 * cols - 1300.0).abs() < 1e-6, "{}", ed.scroll_x);
+        assert!((ed.scroll_y + 0.6 * ed.canvas_rows - 2480.0).abs() < 1e-6, "{}", ed.scroll_y);
+        ed.set_zoom(0.5, Some((0.3, 0.6)));
+        let cols = ed.canvas_w_px as f64 / ed.zoom as f64;
+        assert!((ed.scroll_x + 0.3 * cols - 1300.0).abs() < 1e-6, "{}", ed.scroll_x);
+    }
+
+    #[test]
+    fn eyedropper_reads_the_shown_pixel() {
+        let mut ed = wide_editor();
+        assert_eq!(ed.color_at(300, 260), Some(Color32::from_rgb(4, 44, 7)));
+        // After a side crop, columns count from the crop's left edge.
+        ed.set_crop(100, 3000);
+        assert_eq!(ed.color_at(300, 160), Some(Color32::from_rgb(4, 44, 7)));
+        assert_eq!(ed.color_at(5000, 0), None);
+    }
 
     #[test]
     fn zoom_steps_change_zoom() {

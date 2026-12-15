@@ -777,10 +777,9 @@ const KEYS: &[(&str, &str)] = &[
     ("휠 · Ctrl+휠", "스크롤 · 확대/축소"),
     ("가운데·오른쪽 드래그", "화면 이동"),
     ("↑ ↓", "재생헤드 1px (Shift 10, Ctrl 100)"),
-    ("I · O", "구간 시작점 · 끝점"),
     ("Delete", "구간 자르기"),
     ("Esc", "선택 취소"),
-    ("B", "공백 넣기 (우클릭으로 높이·색)"),
+    ("B", "공백 넣기 (옆 버튼에서 높이·색)"),
     ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter)"),
     ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
     ("Ctrl+0 · Ctrl+1", "가로폭을 창에 맞춤 · 100%"),
@@ -834,10 +833,10 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
     history_button(ui, ed, false);
     ui.add_space(4.0);
     widgets::tray(ui, 252.0, |ui| {
-        if widgets::button(ui, Kind::Tool, "위쪽 전부", 28.0, true).on_hover_text("재생헤드 위쪽 전부 자르기").clicked() {
+        if widgets::button(ui, Kind::Tool, "위쪽 자르기", 28.0, true).on_hover_text("재생헤드 위쪽을 전부 잘라냅니다").clicked() {
             ed.trim_above();
         }
-        if widgets::button(ui, Kind::Tool, "아래쪽 전부", 28.0, true).on_hover_text("재생헤드 아래쪽 전부 자르기").clicked() {
+        if widgets::button(ui, Kind::Tool, "아래쪽 자르기", 28.0, true).on_hover_text("재생헤드 아래쪽을 전부 잘라냅니다").clicked() {
             ed.trim_below();
         }
         let has = ed.selection().is_some();
@@ -846,21 +845,126 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.cut_selection();
         }
     });
-    let blank = widgets::button(ui, Kind::Tool, "공백 넣기", 32.0, true).on_hover_text(format!("재생헤드 위치에 {} px 빈 영역 (B) · 우클릭: 높이와 색", fmt_int(ed.blank_height as u64)));
+    let blank = widgets::button(ui, Kind::Tool, "공백 넣기", 32.0, true).on_hover_text(format!("재생헤드 위치에 {} px 빈 영역 (B)", fmt_int(ed.blank_height as u64)));
     if blank.clicked() {
         ed.insert_blank();
     }
-    blank.context_menu(|ui| {
+    blank_settings(ui, ed);
+    if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
+        ed.set_crop_mode(true);
+    }
+    widgets::vsep(ui, 4.0);
+}
+
+/// Colours offered for a blank, before the full picker.
+const BLANK_PALETTE: [Color32; 12] = [
+    Color32::WHITE,
+    Color32::from_rgb(0xf4, 0xf5, 0xf7),
+    Color32::from_rgb(0xd9, 0xdc, 0xe1),
+    Color32::from_rgb(0x9a, 0x9f, 0xa8),
+    Color32::from_rgb(0x4b, 0x50, 0x58),
+    Color32::BLACK,
+    Color32::from_rgb(0xff, 0xf3, 0xd6),
+    Color32::from_rgb(0xfd, 0xe2, 0xe4),
+    Color32::from_rgb(0xe3, 0xf2, 0xe1),
+    Color32::from_rgb(0xdf, 0xec, 0xfb),
+    Color32::from_rgb(0xec, 0xe4, 0xf8),
+    Color32::from_rgb(0x1f, 0x2a, 0x44),
+];
+
+/// The blank's height and colour: a button showing both, opening a panel to set them.
+fn blank_settings(ui: &mut egui::Ui, ed: &mut Editor) {
+    let label = format!("{} px", fmt_int(ed.blank_height as u64));
+    let galley = ui.painter().layout_no_wrap(label.clone(), widgets::regular(13.0), widgets::BODY);
+    let size = egui::vec2(12.0 + 16.0 + 8.0 + galley.size().x + 8.0 + 12.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if resp.is_pointer_button_down_on() { widgets::BORDER } else if resp.hovered() { widgets::HOVER } else { Color32::TRANSPARENT };
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, fill);
+    let sw = egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0 + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
+    p.rect_filled(sw, 4.0, ed.blank_color);
+    p.rect_stroke(sw, 4.0, egui::Stroke::new(1.0, widgets::LINE), egui::StrokeKind::Inside);
+    p.galley(egui::pos2(sw.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, widgets::BODY);
+    p.text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, "▾", widgets::regular(10.0), WEAK);
+    let resp = resp.on_hover_text("공백 높이와 색 설정");
+
+    egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_width(232.0);
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        ui.label(RichText::new("공백 높이").font(widgets::semibold(12.0)).color(WEAK));
         ui.horizontal(|ui| {
-            ui.label("높이");
-            ui.add(egui::DragValue::new(&mut ed.blank_height).range(1..=100_000).suffix(" px"));
+            // Typed by hand: digits only, applied as they are typed.
+            let id = egui::Id::unique("blank_h");
+            let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| ed.blank_height.to_string());
+            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0));
+            text.retain(|c| c.is_ascii_digit());
+            if r.changed()
+                && let Ok(v) = text.parse::<u32>()
+            {
+                ed.blank_height = v.clamp(1, 100_000);
+            }
+            // Kept only while typing; otherwise it shows the height as it is.
+            if r.has_focus() {
+                ui.data_mut(|d| d.insert_temp(id, text));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+            }
+            ui.label("px");
         });
         ui.horizontal(|ui| {
-            ui.label("색");
-            ui.color_edit_button_srgba(&mut ed.blank_color);
+            for v in [20u32, 40, 80, 160] {
+                if widgets::button(ui, Kind::Secondary, &v.to_string(), 28.0, true).clicked() {
+                    ed.blank_height = v;
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("색").font(widgets::semibold(12.0)).color(WEAK));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button(ui, Kind::Secondary, "스포이드", 28.0, true).on_hover_text("이미지에서 색을 찍어 가져옵니다 (Esc 취소)").clicked() {
+                    ed.eyedropper = true;
+                    ui.close();
+                }
+            });
+        });
+        egui::Grid::new("blank_palette").spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
+            for (i, &c) in BLANK_PALETTE.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                let chosen = ed.blank_color == c;
+                ui.painter().rect_filled(r, 6.0, c);
+                let stroke = if chosen { egui::Stroke::new(2.0, widgets::BLUE) } else { egui::Stroke::new(1.0, widgets::LINE) };
+                ui.painter().rect_stroke(r, 6.0, stroke, egui::StrokeKind::Inside);
+                if resp.clicked() {
+                    ed.blank_color = c;
+                }
+                if i % 6 == 5 {
+                    ui.end_row();
+                }
+            }
+        });
+        egui::color_picker::color_picker_color32(ui, &mut ed.blank_color, egui::color_picker::Alpha::Opaque);
+        ui.horizontal(|ui| {
+            ui.label("HEX");
+            let [r, g, b, _] = ed.blank_color.to_array();
+            let id = egui::Id::unique("blank_hex");
+            let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| format!("#{r:02X}{g:02X}{b:02X}"));
+            let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0));
+            if resp.changed() {
+                let hex = text.trim().trim_start_matches('#');
+                if hex.len() == 6
+                    && let Ok(v) = u32::from_str_radix(hex, 16)
+                {
+                    ed.blank_color = Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+                }
+            }
+            if resp.has_focus() {
+                ui.data_mut(|d| d.insert_temp(id, text));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+            }
         });
     });
-    widgets::vsep(ui, 4.0);
 }
 
 /// Undo or redo, with the history list on right-click (like a browser's back button).
@@ -968,9 +1072,6 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             }
         }
         widgets::vsep(ui, 4.0);
-        if !ed.crop_mode && widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
-            ed.set_crop_mode(true);
-        }
         widgets::tray(ui, 120.0, |ui| {
             if widgets::icon_button(ui, "−", 28.0, true).on_hover_text("축소 (Ctrl+−)").clicked() {
                 ed.zoom_step(false);
@@ -993,8 +1094,6 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
                     .on_hover_text(format!("원래 {} px", fmt_int(ed.full_width() as u64)));
             } else if let Some((a, b)) = ed.selection() {
                 selection_chip(ui, ed, b - a);
-            } else {
-                ui.add(egui::Label::new(RichText::new("드래그해서 지울 구간 선택").color(WEAK)).truncate());
             }
         });
     });
