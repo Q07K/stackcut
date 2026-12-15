@@ -794,20 +794,20 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.cut_selection();
         }
     });
-    // Blank: insert, its height and its colour, all in one group like the cuts.
+    // Blank: its colour, its height, then insert, all in one group like the cuts.
     widgets::tray(ui, 272.0, |ui| {
-        if widgets::button(ui, Kind::Tool, "공백 넣기", 28.0, true).on_hover_text("재생헤드 위치에 공백 넣기 (B)").clicked() {
-            ed.insert_blank();
+        if eyedropper_button(ui, ed.eyedropper).on_hover_text("스포이드: 이미지에서 공백 색을 찍어 옵니다 (Esc 취소)").clicked() {
+            ed.eyedropper = !ed.eyedropper;
         }
-        blank_height(ui, ed);
         let [r, g, b, _] = ed.blank_color.to_array();
-        let (sw, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+        let (sw, resp) = ui.allocate_exact_size(egui::vec2(24.0, 28.0), egui::Sense::hover());
         let sw = egui::Rect::from_center_size(sw.center(), egui::vec2(18.0, 18.0));
         ui.painter().rect_filled(sw, 4.0, ed.blank_color);
         ui.painter().rect_stroke(sw, 4.0, egui::Stroke::new(1.0, widgets::FAINT), egui::StrokeKind::Inside);
         resp.on_hover_text(format!("공백 색 #{r:02X}{g:02X}{b:02X}"));
-        if eyedropper_button(ui, ed.eyedropper).on_hover_text("스포이드: 이미지에서 공백 색을 찍어 옵니다 (Esc 취소)").clicked() {
-            ed.eyedropper = !ed.eyedropper;
+        blank_height(ui, ed);
+        if widgets::button(ui, Kind::Tool, "공백 넣기", 28.0, true).on_hover_text("재생헤드 위치에 공백 넣기 (B)").clicked() {
+            ed.insert_blank();
         }
     });
     if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
@@ -868,14 +868,22 @@ fn eyedropper_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
     if on {
         p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, widgets::BLUE), egui::StrokeKind::Inside);
     }
-    // A pipette leaning to the right: bulb at the top right, glass down to the tip.
-    let c = rect.center();
-    let at = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
-    p.line_segment([at(3.5, -3.5), at(6.0, -6.0)], egui::Stroke::new(5.0, ink));
-    p.circle_filled(at(6.0, -6.0), 2.5, ink);
-    p.line_segment([at(1.0, -5.0), at(5.0, -1.0)], egui::Stroke::new(2.0, ink));
-    p.line_segment([at(-5.5, 5.5), at(3.0, -3.0)], egui::Stroke::new(2.0, ink));
-    p.line_segment([at(-7.5, 7.5), at(-5.5, 5.5)], egui::Stroke::new(1.5, ink));
+    // An eyedropper on a 24-unit grid, drawn 18 px: a hollow glass tube from the tip at the
+    // bottom left up to a collar, and a rubber bulb at the top right.
+    let s = 18.0 / 24.0;
+    let o = rect.center() - egui::vec2(12.0 * s, 12.0 * s);
+    let at = |x: f32, y: f32| o + egui::vec2(x * s, y * s);
+    let thin = egui::Stroke::new(1.5, ink);
+    let thick = |p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, w: f32| {
+        // A bar with round ends.
+        p.line_segment([a, b], egui::Stroke::new(w, ink));
+        p.circle_filled(a, w / 2.0, ink);
+        p.circle_filled(b, w / 2.0, ink);
+    };
+    p.add(egui::Shape::line(vec![at(12.0, 9.0), at(3.0, 18.0), at(3.0, 21.0), at(6.0, 21.0), at(15.0, 12.0)], thin));
+    p.line_segment([at(2.0, 22.0), at(3.0, 21.0)], thin);
+    thick(p, at(11.0, 8.0), at(16.0, 13.0), 3.0);
+    thick(p, at(14.5, 9.5), at(19.0, 5.0), 5.5);
     resp
 }
 
