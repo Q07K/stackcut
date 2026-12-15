@@ -258,6 +258,22 @@ impl Editor {
         self.apply(format!("{} px 공백 · {}행", fmt_int(h as u64), fmt_int(p as u64)), |e| e.insert_blank(p, h, c));
     }
 
+    /// Gives every blank band the current blank colour (one undo step).
+    pub fn recolor_blanks(&mut self) {
+        let (n, c) = (self.doc.edl.blank_count(), self.blank_color.to_srgba_unmultiplied());
+        self.apply(format!("공백 {n}개 색 변경"), |e| e.recolor_blanks(c));
+    }
+
+    /// Blank bands in the image, and how many of them already have the current blank colour.
+    pub fn blanks_in_color(&self) -> (usize, usize) {
+        let c = self.blank_color.to_srgba_unmultiplied();
+        let all = self.doc.edl.segments.iter().filter_map(|s| match s {
+            Segment::Blank { color, .. } => Some(*color == c),
+            _ => None,
+        });
+        all.fold((0, 0), |(n, k), same| (n + 1, k + usize::from(same)))
+    }
+
     /// Turns side-crop mode on or off. In crop mode the whole width is shown.
     pub fn set_crop_mode(&mut self, on: bool) {
         if self.crop_mode == on {

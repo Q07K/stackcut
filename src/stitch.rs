@@ -91,11 +91,19 @@ impl Joiner {
     fn compare(&mut self, a: &RgbaImage, b: &RgbaImage, d: u32) {
         let (w, h) = (self.w, self.h);
         let n = self.x_end as usize * 4;
-        let row = |f: &RgbaImage, y: u32| -> Vec<u8> { f.as_raw()[(y * w) as usize * 4..][..n].to_vec() };
+        fn row(f: &RgbaImage, y: u32, n: usize) -> &[u8] {
+            &f.as_raw()[(y * f.width()) as usize * 4..][..n]
+        }
+        // Rows nearly alike: most pixels equal. A bar that stays on screen may still change a
+        // little (a reading-progress line grows a bit every frame).
+        let alike = |p: &[u8], q: &[u8]| {
+            let same = p.as_chunks::<4>().0.iter().zip(q.as_chunks::<4>().0).filter(|(x, y)| x.iter().zip(y.iter()).all(|(u, v)| u.abs_diff(*v) <= 8)).count();
+            same * 10 >= n / 4 * 9
+        };
         // A band row stays put, and is not simply the moved page looking the same (blank space).
         let still = |y: u32| {
-            let rb = row(b, y);
-            row(a, y) == rb && (y + d >= h || row(a, y + d) != rb)
+            let rb = row(b, y, n);
+            alike(row(a, y, n), rb) && (y + d >= h || !alike(row(a, y + d, n), rb))
         };
         let top = (0..self.top.min(h)).take_while(|&y| still(y)).count() as u32;
         let bottom = (0..self.bottom.min(h)).take_while(|&k| still(h - 1 - k)).count() as u32;
@@ -217,6 +225,28 @@ mod tests {
         assert_eq!((j.top_band, j.crop_right, j.width, j.height), (30, 12, 188, 900));
         for y in [30, 260, 640, 899] {
             assert_eq!(s.row(y), &p.as_raw()[y as usize * 800..][..188 * 4], "row {y}");
+        }
+    }
+
+    #[test]
+    fn bar_that_changes_a_little_is_still_kept_once() {
+        // A fixed bar at the top with a reading-progress line in it that grows every frame.
+        let p = page(200, 1000);
+        let at = [0, 200, 400, 600];
+        let mut f = frames_of(&p, 300, &at, 0, 0);
+        for (k, fr) in f.iter_mut().enumerate() {
+            for y in 0..6 {
+                for x in 0..200 {
+                    let on = y < 3 && x < 20 + k as u32 * 10;
+                    fr.put_pixel(x, y, if on { Rgba([0, 0, 0, 255]) } else { Rgba([238, 238, 238, 255]) });
+                }
+            }
+        }
+        let (s, j) = join(&f, &at).unwrap();
+        assert_eq!(j.top_band, 6);
+        // Below the first frame the page runs on with no bar in it.
+        for y in [206, 300, 405, 610, 899] {
+            assert_eq!(s.row(y), &p.as_raw()[y as usize * 800..][..j.width as usize * 4], "row {y}");
         }
     }
 

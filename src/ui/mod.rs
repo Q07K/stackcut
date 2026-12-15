@@ -349,10 +349,15 @@ impl App {
         };
         let stores = ed.doc.stores.clone();
         let edl = ed.doc.edl.clone();
-        let opts = ExportOptions { compression: if dlg.best { Compression::Best } else { Compression::Fast }, ..Default::default() };
+        let best = dlg.best;
+        let opts = ExportOptions { compression: if best { Compression::Best } else { Compression::Fast }, ..Default::default() };
         self.start_job("내보내는 중", false, move |st, cancel| {
             let view = crate::edl::EditedView::new(&stores, &edl);
-            let progress = |p: f32| *st.lock().unwrap() = (p, format!("{:.0}%", p * 100.0));
+            // The smallest PNG is compressed in one go after 20%, with no progress inside.
+            let progress = |p: f32| {
+                let text = if best && (0.2..0.95).contains(&p) { "압축하는 중 · 긴 이미지는 몇 분 걸립니다".to_string() } else { format!("{:.0}%", p * 100.0) };
+                *st.lock().unwrap() = (p, text);
+            };
             match export::export(&view, Format::Png, &path, &opts, &progress, cancel) {
                 Ok(r) => JobResult::Exported(r),
                 Err(e) if cancel.load(Ordering::Relaxed) => JobResult::Failed("내보내기를 취소했습니다".into(), format!("{e}")),
@@ -613,7 +618,7 @@ impl App {
             self.save_project();
         }
         if out.export && self.export_dlg.is_none() {
-            self.export_dlg = Some(ExportDialog { best: false });
+            self.export_dlg = Some(ExportDialog { best: true });
         }
     }
 
@@ -679,8 +684,8 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut dlg.best, RichText::new("더 작게 압축").color(widgets::BODY));
-                    ui.label(RichText::new("· 느림, 화질은 같음").color(WEAK));
+                    ui.checkbox(&mut dlg.best, RichText::new("용량 최소로").color(widgets::BODY));
+                    ui.label(RichText::new("· 화질 그대로, 약 15% 작음 · 긴 이미지는 몇 분 걸림").color(WEAK));
                 });
                 if h > export::png::LIBPNG_DEFAULT_MAX_ROWS {
                     ui.label(RichText::new("높이가 100만 px를 넘으면 일부 뷰어가 이 PNG를 열지 못합니다. 아래쪽을 잘라 두 번에 나눠 내보내는 방법도 있습니다.").color(WARN_INK));
@@ -964,6 +969,15 @@ fn blank_settings(ui: &mut egui::Ui, ed: &mut Editor) {
                 ui.data_mut(|d| d.remove::<String>(id));
             }
         });
+        // Blanks already in the image take the colour in one go.
+        let (n, same) = ed.blanks_in_color();
+        if n > 0 {
+            ui.separator();
+            let tip = if same == n { "넣은 공백이 모두 이 색입니다".to_string() } else { format!("넣은 공백 {n}개를 모두 이 색으로 바꿉니다 (실행 취소 가능)") };
+            if widgets::button(ui, Kind::Secondary, &format!("넣은 공백 {n}개 모두 이 색으로"), 32.0, same < n).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
+                ed.recolor_blanks();
+            }
+        }
     });
 }
 
