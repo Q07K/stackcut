@@ -728,7 +728,7 @@ const KEYS: &[(&str, &str)] = &[
     ("↑ ↓", "재생헤드 1px (Shift 10, Ctrl 100)"),
     ("Delete", "구간 자르기"),
     ("Esc", "선택 취소"),
-    ("B", "공백 넣기 (옆 버튼에서 높이·색)"),
+    ("B", "공백 넣기 (높이는 옆 칸, 색은 스포이드)"),
     ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter)"),
     ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
     ("Ctrl+0 · Ctrl+1", "가로폭을 창에 맞춤 · 100%"),
@@ -794,12 +794,21 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.cut_selection();
         }
     });
-    // Blank: insert, and its height and colour, in one group like the cuts.
-    widgets::tray(ui, 196.0, |ui| {
+    // Blank: insert, its height and its colour, all in one group like the cuts.
+    widgets::tray(ui, 272.0, |ui| {
         if widgets::button(ui, Kind::Tool, "공백 넣기", 28.0, true).on_hover_text("재생헤드 위치에 공백 넣기 (B)").clicked() {
             ed.insert_blank();
         }
-        blank_settings(ui, ed);
+        blank_height(ui, ed);
+        let [r, g, b, _] = ed.blank_color.to_array();
+        let (sw, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+        let sw = egui::Rect::from_center_size(sw.center(), egui::vec2(18.0, 18.0));
+        ui.painter().rect_filled(sw, 4.0, ed.blank_color);
+        ui.painter().rect_stroke(sw, 4.0, egui::Stroke::new(1.0, widgets::FAINT), egui::StrokeKind::Inside);
+        resp.on_hover_text(format!("공백 색 #{r:02X}{g:02X}{b:02X}"));
+        if eyedropper_button(ui, ed.eyedropper).on_hover_text("스포이드: 이미지에서 공백 색을 찍어 옵니다 (Esc 취소)").clicked() {
+            ed.eyedropper = !ed.eyedropper;
+        }
     });
     if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
         ed.set_crop_mode(true);
@@ -807,81 +816,35 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
     widgets::vsep(ui, 4.0);
 }
 
-/// Blank heights offered in the settings.
+/// Blank heights offered next to the height field.
 const BLANK_PRESETS: [u32; 5] = [20, 40, 80, 160, 200];
 
-/// The blank's height and colour: one button showing both, opening one panel to set them.
-fn blank_settings(ui: &mut egui::Ui, ed: &mut Editor) {
-    let label = format!("{} px", fmt_int(ed.blank_height as u64));
-    let galley = ui.painter().layout_no_wrap(label, widgets::regular(13.0), widgets::BODY);
-    let size = egui::vec2(8.0 + 16.0 + 6.0 + galley.size().x + 6.0 + 8.0 + 8.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if resp.is_pointer_button_down_on() { widgets::BORDER } else if resp.hovered() { widgets::HOVER } else { Color32::TRANSPARENT };
-    let p = ui.painter();
-    p.rect_filled(rect, 4.0, fill);
-    let sw = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
-    p.rect_filled(sw, 4.0, ed.blank_color);
-    p.rect_stroke(sw, 4.0, egui::Stroke::new(1.0, widgets::LINE), egui::StrokeKind::Inside);
-    p.galley(egui::pos2(sw.right() + 6.0, rect.center().y - galley.size().y / 2.0), galley, widgets::BODY);
-    p.text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, "▾", widgets::regular(10.0), WEAK);
-    let resp = resp.on_hover_text("공백 높이와 색");
-
-    egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_width(256.0);
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-        ui.label(RichText::new("공백 설정").font(widgets::semibold(14.0)).color(INK));
-        // Height: typed by hand (digits only, applied as typed) or one of the presets.
-        ui.horizontal(|ui| {
-            ui.add_sized([32.0, 28.0], egui::Label::new(RichText::new("높이").color(WEAK)));
-            let id = egui::Id::unique("blank_h");
-            let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| ed.blank_height.to_string());
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(88.0));
-            text.retain(|c| c.is_ascii_digit());
-            if r.changed()
-                && let Ok(v) = text.parse::<u32>()
-            {
-                ed.blank_height = v.clamp(1, 100_000);
-            }
-            // Kept only while typing; otherwise it shows the height as it is.
-            if r.has_focus() {
-                ui.data_mut(|d| d.insert_temp(id, text));
-            } else {
-                ui.data_mut(|d| d.remove::<String>(id));
-            }
-            ui.label("px");
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(40.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for v in BLANK_PRESETS {
-                let on = ed.blank_height == v;
-                let r = widgets::button_colored(ui, if on { Kind::Secondary } else { Kind::Tool }, &v.to_string(), 28.0, true, on.then_some(widgets::BLUE));
-                if r.clicked() {
-                    ed.blank_height = v;
-                }
-            }
-        });
-        // Colour: what the blank will be, taken from the image with the eyedropper.
-        ui.horizontal(|ui| {
-            ui.add_sized([32.0, 28.0], egui::Label::new(RichText::new("색").color(WEAK)));
-            let (sw, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-            ui.painter().rect_filled(sw, 6.0, ed.blank_color);
-            ui.painter().rect_stroke(sw, 6.0, egui::Stroke::new(1.0, widgets::LINE), egui::StrokeKind::Inside);
-            let [r, g, b, _] = ed.blank_color.to_array();
-            ui.label(RichText::new(format!("#{r:02X}{g:02X}{b:02X}")).color(widgets::BODY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if eyedropper_button(ui, ed.eyedropper).on_hover_text("스포이드: 이미지에서 색을 찍어 가져옵니다 (Esc 취소)").clicked() {
-                    ed.eyedropper = !ed.eyedropper;
-                    ui.close();
-                }
-            });
-        });
-        // Blanks already in the image take the colour in one go.
-        let (n, same) = ed.blanks_in_color();
-        if n > 0 {
-            let tip = if same == n { "넣은 공백이 모두 이 색입니다".to_string() } else { format!("넣은 공백 {n}개를 모두 이 색으로 바꿉니다 (실행 취소 가능)") };
-            if widgets::button(ui, Kind::Secondary, &format!("넣은 공백 {n}개 모두 이 색으로"), 32.0, same < n).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
-                ed.recolor_blanks();
+/// The blank height: typed in (digits only, applied as typed), or picked from the presets.
+fn blank_height(ui: &mut egui::Ui, ed: &mut Editor) {
+    let id = egui::Id::unique("blank_h");
+    let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| ed.blank_height.to_string());
+    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(48.0).font(widgets::regular(13.0))).on_hover_text("공백 높이 (px)");
+    text.retain(|c| c.is_ascii_digit());
+    if r.changed()
+        && let Ok(v) = text.parse::<u32>()
+    {
+        ed.blank_height = v.clamp(1, 100_000);
+    }
+    // Kept only while typing; otherwise it shows the height as it is.
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    let more = widgets::button(ui, Kind::Tool, "px ▾", 28.0, true).on_hover_text("자주 쓰는 높이");
+    egui::Popup::from_toggle_button_response(&more).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for v in BLANK_PRESETS {
+            let on = ed.blank_height == v;
+            let b = egui::Button::new(RichText::new(format!("{v} px")).color(if on { widgets::BLUE } else { widgets::BODY })).frame_when_inactive(false).min_size(egui::vec2(96.0, 28.0));
+            if ui.add(b).clicked() {
+                ed.blank_height = v;
+                ui.close();
             }
         }
     });
@@ -897,12 +860,14 @@ fn eyedropper_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
     } else if resp.hovered() {
         widgets::HOVER
     } else {
-        Color32::WHITE
+        Color32::TRANSPARENT
     };
     let ink = if on { widgets::BLUE } else { widgets::BODY };
     let p = ui.painter();
-    p.rect_filled(rect, 6.0, fill);
-    p.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, if on { widgets::BLUE } else { widgets::LINE }), egui::StrokeKind::Inside);
+    p.rect_filled(rect, 4.0, fill);
+    if on {
+        p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, widgets::BLUE), egui::StrokeKind::Inside);
+    }
     // A pipette leaning to the right: bulb at the top right, glass down to the tip.
     let c = rect.center();
     let at = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);

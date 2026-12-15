@@ -185,21 +185,6 @@ impl Edl {
         self.insert_segment(y, Segment::Blank { height, color });
     }
 
-    /// Number of blank bands.
-    pub fn blank_count(&self) -> usize {
-        self.segments.iter().filter(|s| matches!(s, Segment::Blank { .. })).count()
-    }
-
-    /// Gives every blank band `color`.
-    pub fn recolor_blanks(&mut self, color: [u8; 4]) {
-        for s in &mut self.segments {
-            if let Segment::Blank { color: c, .. } = s {
-                *c = color;
-            }
-        }
-        self.normalize();
-    }
-
     fn insert_segment(&mut self, y: u32, new: Segment) {
         let mut out = Vec::with_capacity(self.segments.len() + 2);
         let mut p = 0;
@@ -429,18 +414,6 @@ pub fn detect_side_margins(src: &dyn RowSource, rows: impl IntoIterator<Item = u
 mod tests {
     use super::*;
     use crate::store::collect_rows;
-
-    #[test]
-    fn recolor_blanks_changes_every_blank() {
-        let mut e = Edl::identity(&[100]);
-        e.insert_blank(10, 5, W);
-        e.insert_blank(60, 7, [1, 2, 3, 255]);
-        assert_eq!(e.blank_count(), 2);
-        e.recolor_blanks([9, 9, 9, 255]);
-        let colors: Vec<[u8; 4]> = e.segments.iter().filter_map(|s| match *s { Segment::Blank { color, .. } => Some(color), _ => None }).collect();
-        assert_eq!(colors, vec![[9, 9, 9, 255]; 2]);
-        assert_eq!(e.height(), 112);
-    }
 
     #[test]
     fn set_crop_clamps_and_clears() {
