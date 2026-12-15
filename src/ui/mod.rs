@@ -794,58 +794,48 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.cut_selection();
         }
     });
-    let blank = widgets::button(ui, Kind::Tool, "공백 넣기", 32.0, true).on_hover_text(format!("재생헤드 위치에 {} px 빈 영역 (B)", fmt_int(ed.blank_height as u64)));
-    if blank.clicked() {
-        ed.insert_blank();
-    }
-    blank_settings(ui, ed);
+    // Blank: insert, and its height and colour, in one group like the cuts.
+    widgets::tray(ui, 196.0, |ui| {
+        if widgets::button(ui, Kind::Tool, "공백 넣기", 28.0, true).on_hover_text("재생헤드 위치에 공백 넣기 (B)").clicked() {
+            ed.insert_blank();
+        }
+        blank_settings(ui, ed);
+    });
     if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
         ed.set_crop_mode(true);
     }
     widgets::vsep(ui, 4.0);
 }
 
-/// Colours offered for a blank, before the full picker.
-const BLANK_PALETTE: [Color32; 12] = [
-    Color32::WHITE,
-    Color32::from_rgb(0xf4, 0xf5, 0xf7),
-    Color32::from_rgb(0xd9, 0xdc, 0xe1),
-    Color32::from_rgb(0x9a, 0x9f, 0xa8),
-    Color32::from_rgb(0x4b, 0x50, 0x58),
-    Color32::BLACK,
-    Color32::from_rgb(0xff, 0xf3, 0xd6),
-    Color32::from_rgb(0xfd, 0xe2, 0xe4),
-    Color32::from_rgb(0xe3, 0xf2, 0xe1),
-    Color32::from_rgb(0xdf, 0xec, 0xfb),
-    Color32::from_rgb(0xec, 0xe4, 0xf8),
-    Color32::from_rgb(0x1f, 0x2a, 0x44),
-];
+/// Blank heights offered in the settings.
+const BLANK_PRESETS: [u32; 5] = [20, 40, 80, 160, 200];
 
-/// The blank's height and colour: a button showing both, opening a panel to set them.
+/// The blank's height and colour: one button showing both, opening one panel to set them.
 fn blank_settings(ui: &mut egui::Ui, ed: &mut Editor) {
     let label = format!("{} px", fmt_int(ed.blank_height as u64));
-    let galley = ui.painter().layout_no_wrap(label.clone(), widgets::regular(13.0), widgets::BODY);
-    let size = egui::vec2(12.0 + 16.0 + 8.0 + galley.size().x + 8.0 + 12.0, 32.0);
+    let galley = ui.painter().layout_no_wrap(label, widgets::regular(13.0), widgets::BODY);
+    let size = egui::vec2(8.0 + 16.0 + 6.0 + galley.size().x + 6.0 + 8.0 + 8.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if resp.is_pointer_button_down_on() { widgets::BORDER } else if resp.hovered() { widgets::HOVER } else { Color32::TRANSPARENT };
     let p = ui.painter();
-    p.rect_filled(rect, 6.0, fill);
-    let sw = egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0 + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
+    p.rect_filled(rect, 4.0, fill);
+    let sw = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
     p.rect_filled(sw, 4.0, ed.blank_color);
     p.rect_stroke(sw, 4.0, egui::Stroke::new(1.0, widgets::LINE), egui::StrokeKind::Inside);
-    p.galley(egui::pos2(sw.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, widgets::BODY);
-    p.text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, "▾", widgets::regular(10.0), WEAK);
-    let resp = resp.on_hover_text("공백 높이와 색 설정");
+    p.galley(egui::pos2(sw.right() + 6.0, rect.center().y - galley.size().y / 2.0), galley, widgets::BODY);
+    p.text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, "▾", widgets::regular(10.0), WEAK);
+    let resp = resp.on_hover_text("공백 높이와 색");
 
     egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_width(232.0);
+        ui.set_width(256.0);
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-        ui.label(RichText::new("공백 높이").font(widgets::semibold(12.0)).color(WEAK));
+        ui.label(RichText::new("공백 설정").font(widgets::semibold(14.0)).color(INK));
+        // Height: typed by hand (digits only, applied as typed) or one of the presets.
         ui.horizontal(|ui| {
-            // Typed by hand: digits only, applied as they are typed.
+            ui.add_sized([32.0, 28.0], egui::Label::new(RichText::new("높이").color(WEAK)));
             let id = egui::Id::unique("blank_h");
             let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| ed.blank_height.to_string());
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(88.0));
             text.retain(|c| c.is_ascii_digit());
             if r.changed()
                 && let Ok(v) = text.parse::<u32>()
@@ -861,68 +851,67 @@ fn blank_settings(ui: &mut egui::Ui, ed: &mut Editor) {
             ui.label("px");
         });
         ui.horizontal(|ui| {
-            for v in [20u32, 40, 80, 160] {
-                if widgets::button(ui, Kind::Secondary, &v.to_string(), 28.0, true).clicked() {
+            ui.add_space(40.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for v in BLANK_PRESETS {
+                let on = ed.blank_height == v;
+                let r = widgets::button_colored(ui, if on { Kind::Secondary } else { Kind::Tool }, &v.to_string(), 28.0, true, on.then_some(widgets::BLUE));
+                if r.clicked() {
                     ed.blank_height = v;
                 }
             }
         });
-        ui.separator();
+        // Colour: what the blank will be, taken from the image with the eyedropper.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("색").font(widgets::semibold(12.0)).color(WEAK));
+            ui.add_sized([32.0, 28.0], egui::Label::new(RichText::new("색").color(WEAK)));
+            let (sw, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+            ui.painter().rect_filled(sw, 6.0, ed.blank_color);
+            ui.painter().rect_stroke(sw, 6.0, egui::Stroke::new(1.0, widgets::LINE), egui::StrokeKind::Inside);
+            let [r, g, b, _] = ed.blank_color.to_array();
+            ui.label(RichText::new(format!("#{r:02X}{g:02X}{b:02X}")).color(widgets::BODY));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::button(ui, Kind::Secondary, "스포이드", 28.0, true).on_hover_text("이미지에서 색을 찍어 가져옵니다 (Esc 취소)").clicked() {
-                    ed.eyedropper = true;
+                if eyedropper_button(ui, ed.eyedropper).on_hover_text("스포이드: 이미지에서 색을 찍어 가져옵니다 (Esc 취소)").clicked() {
+                    ed.eyedropper = !ed.eyedropper;
                     ui.close();
                 }
             });
         });
-        egui::Grid::new("blank_palette").spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
-            for (i, &c) in BLANK_PALETTE.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-                let chosen = ed.blank_color == c;
-                ui.painter().rect_filled(r, 6.0, c);
-                let stroke = if chosen { egui::Stroke::new(2.0, widgets::BLUE) } else { egui::Stroke::new(1.0, widgets::LINE) };
-                ui.painter().rect_stroke(r, 6.0, stroke, egui::StrokeKind::Inside);
-                if resp.clicked() {
-                    ed.blank_color = c;
-                }
-                if i % 6 == 5 {
-                    ui.end_row();
-                }
-            }
-        });
-        egui::color_picker::color_picker_color32(ui, &mut ed.blank_color, egui::color_picker::Alpha::Opaque);
-        ui.horizontal(|ui| {
-            ui.label("HEX");
-            let [r, g, b, _] = ed.blank_color.to_array();
-            let id = egui::Id::unique("blank_hex");
-            let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| format!("#{r:02X}{g:02X}{b:02X}"));
-            let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0));
-            if resp.changed() {
-                let hex = text.trim().trim_start_matches('#');
-                if hex.len() == 6
-                    && let Ok(v) = u32::from_str_radix(hex, 16)
-                {
-                    ed.blank_color = Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
-                }
-            }
-            if resp.has_focus() {
-                ui.data_mut(|d| d.insert_temp(id, text));
-            } else {
-                ui.data_mut(|d| d.remove::<String>(id));
-            }
-        });
         // Blanks already in the image take the colour in one go.
         let (n, same) = ed.blanks_in_color();
         if n > 0 {
-            ui.separator();
             let tip = if same == n { "넣은 공백이 모두 이 색입니다".to_string() } else { format!("넣은 공백 {n}개를 모두 이 색으로 바꿉니다 (실행 취소 가능)") };
             if widgets::button(ui, Kind::Secondary, &format!("넣은 공백 {n}개 모두 이 색으로"), 32.0, same < n).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                 ed.recolor_blanks();
             }
         }
     });
+}
+
+/// A 28 px button with an eyedropper drawn on it; blue while the eyedropper is on.
+fn eyedropper_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let fill = if on {
+        widgets::BLUE_BG
+    } else if resp.is_pointer_button_down_on() {
+        widgets::BORDER
+    } else if resp.hovered() {
+        widgets::HOVER
+    } else {
+        Color32::WHITE
+    };
+    let ink = if on { widgets::BLUE } else { widgets::BODY };
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, fill);
+    p.rect_stroke(rect, 6.0, egui::Stroke::new(1.0, if on { widgets::BLUE } else { widgets::LINE }), egui::StrokeKind::Inside);
+    // A pipette leaning to the right: bulb at the top right, glass down to the tip.
+    let c = rect.center();
+    let at = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+    p.line_segment([at(3.5, -3.5), at(6.0, -6.0)], egui::Stroke::new(5.0, ink));
+    p.circle_filled(at(6.0, -6.0), 2.5, ink);
+    p.line_segment([at(1.0, -5.0), at(5.0, -1.0)], egui::Stroke::new(2.0, ink));
+    p.line_segment([at(-5.5, 5.5), at(3.0, -3.0)], egui::Stroke::new(2.0, ink));
+    p.line_segment([at(-7.5, 7.5), at(-5.5, 5.5)], egui::Stroke::new(1.5, ink));
+    resp
 }
 
 /// Undo or redo, with the history list on right-click (like a browser's back button).

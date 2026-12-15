@@ -93,7 +93,7 @@ impl Editor {
             in_pt: None,
             out_pt: None,
             drag_anchor: None,
-            blank_height: 40,
+            blank_height: 200,
             blank_color: Color32::WHITE,
             eyedropper: false,
             fit_pending: true,
