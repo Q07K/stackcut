@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
+    BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -159,6 +159,37 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     Some(r)
 }
 
+/// The usable part of the window's monitor (without the taskbar, which stays on top).
+fn work_area(hwnd: HWND) -> RECT {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries; `info.cbSize` is set as the API requires.
+    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
+    if ok.as_bool() { info.rcWork } else { virtual_screen() }
+}
+
+/// `r` without the part the taskbar covers. The taskbar's window can reach past the work area
+/// (seen on Windows 11: work area ends at 1770, taskbar window starts at 1710), so its own
+/// rectangle is used.
+fn below_taskbar(mut r: RECT) -> RECT {
+    // SAFETY: plain queries by class name.
+    let Ok(bar) = (unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }) else {
+        return r;
+    };
+    let Some(t) = window_rect(bar) else { return r };
+    if area(&intersect(r, t)) == 0 {
+        return r;
+    }
+    if t.right - t.left >= t.bottom - t.top {
+        // Along the top or the bottom edge.
+        if t.top > r.top { r.bottom = r.bottom.min(t.top) } else { r.top = r.top.max(t.bottom) }
+    } else if t.left > r.left {
+        r.right = r.right.min(t.left);
+    } else {
+        r.left = r.left.max(t.right);
+    }
+    r
+}
+
 fn virtual_screen() -> RECT {
     // SAFETY: simple metric queries.
     unsafe {
@@ -273,8 +304,8 @@ pub fn inspect_window(hwnd: HWND, own_pid: u32) -> Option<Inspected> {
             (estimated_content_rect(hwnd, scale)?, true)
         }
     };
-    // Only what is on a screen can be captured.
-    let rect = intersect(rect, virtual_screen());
+    // Only what is on a screen can be captured, and not what the taskbar covers.
+    let rect = below_taskbar(intersect(intersect(rect, virtual_screen()), work_area(hwnd)));
     if area(&rect) == 0 {
         return None;
     }

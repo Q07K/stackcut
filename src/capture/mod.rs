@@ -244,7 +244,7 @@ pub fn capture_scrolling(
                 return Ok(finish(target, logic::LoopOutcome { cancelled: true, ..Default::default() }, Default::default()));
             }
             let cur = grabber.grab()?;
-            if logic::looks_same(&prev, &cur) {
+            if logic::still(&prev, &cur) {
                 break;
             }
             prev = cur;

@@ -22,8 +22,6 @@ const STEP_FRACTION: f32 = 0.75;
 const MIN_OVERLAP: u32 = 24;
 /// Steps in a row that change nothing before the page counts as ended.
 const END_STEPS: u32 = 3;
-/// A step counts as landing where expected when this share of the checked rows match.
-const MATCH: f32 = 0.85;
 
 /// `MOUSEINPUT::mouseData` for scrolling *down* by `notches` (negative wheel delta,
 /// reinterpreted as the `u32` the struct field expects).
@@ -85,6 +83,8 @@ pub struct Profile {
 }
 
 const BLOCK: usize = 16;
+/// Rows averaged together in a profile.
+const SMOOTH: usize = 8;
 
 impl Profile {
     /// `x_end`: columns from here to the right edge are left out (the scrollbar lives there).
@@ -95,10 +95,27 @@ impl Profile {
         for row in img.as_raw().chunks_exact(w) {
             for b in 0..blocks {
                 let px = &row[b * BLOCK * 4..((b + 1) * BLOCK * 4).min(w)];
-                let sum: u32 = px.chunks_exact(4).map(|p| (p[0] as u32 * 2 + p[1] as u32 * 5 + p[2] as u32) / 8).sum();
+                let sum: u32 = px.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 * 2 + p[1] as u32 * 5 + p[2] as u32) / 8).sum();
                 rows.push((sum / (px.len() / 4).max(1) as u32) as u8);
             }
         }
+        // Each row averaged with the rows below it. Chrome scrolls by fractions of a pixel, so
+        // a thin line is drawn split over two rows differently in every frame; over a few rows
+        // it comes out the same.
+        let h = img.height() as usize;
+        let mut smooth = vec![0u8; rows.len()];
+        for b in 0..blocks {
+            let mut sum: u32 = (0..SMOOTH.min(h)).map(|y| rows[y * blocks + b] as u32).sum();
+            for y in 0..h {
+                let n = SMOOTH.min(h - y) as u32;
+                smooth[y * blocks + b] = ((sum + n / 2) / n) as u8;
+                sum -= rows[y * blocks + b] as u32;
+                if y + SMOOTH < h {
+                    sum += rows[(y + SMOOTH) * blocks + b] as u32;
+                }
+            }
+        }
+        let rows = smooth;
         Self { blocks, rows, height: img.height() }
     }
 
@@ -107,145 +124,69 @@ impl Profile {
         &self.rows[s..s + self.blocks]
     }
 
-    /// A row with something on it: flat rows (blank page, solid bars) match anywhere.
-    fn informative(&self, y: u32) -> bool {
-        let r = self.row(y);
-        let (lo, hi) = r.iter().fold((255u8, 0u8), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        hi - lo > 12
-    }
 }
 
-fn rows_match(a: &[u8], b: &[u8]) -> bool {
-    // Mostly equal: a few blocks may differ (moving bits), the rest within rounding.
-    let bad = a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 10).count();
+/// Rows equal but for a few blocks (moving bits). `tol`: how far a block may differ.
+fn rows_within(a: &[u8], b: &[u8], tol: u8) -> bool {
+    let bad = a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > tol).count();
     bad <= (a.len() / 10).max(2)
 }
 
-/// How well `b` fits `a` scrolled up by `d` rows: the share of `b`'s informative rows in the
-/// overlap that match. None when the overlap has nothing to go by (flat, or too small).
-/// `stride` > 1 checks every stride-th row (for searches).
-fn fit(a: &Profile, b: &Profile, d: u32, stride: u32) -> Option<f32> {
-    let h = a.height.min(b.height);
-    if d + MIN_OVERLAP > h {
-        return None;
-    }
-    let (mut checked, mut good) = (0u32, 0u32);
-    for y in (0..h - d).step_by(stride as usize) {
-        if !b.informative(y) {
-            continue;
-        }
-        checked += 1;
-        if rows_match(a.row(y + d), b.row(y)) {
-            good += 1;
-        }
-    }
-    (checked >= 8).then(|| good as f32 / checked as f32)
-}
-
-/// Average difference between `b` and `a` scrolled up by `d` rows, over `b`'s informative
-/// rows: tells apart distances one row apart that all fit.
+/// Mean difference per block between `b` and `a` scrolled up by `d` rows, over their overlap.
 fn error(a: &Profile, b: &Profile, d: u32) -> f32 {
     let h = a.height.min(b.height);
-    let (mut sum, mut rows) = (0u64, 0u64);
-    for y in 0..h.saturating_sub(d) {
-        if b.informative(y) {
-            sum += a.row(y + d).iter().zip(b.row(y)).map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>();
-            rows += 1;
-        }
+    let rows = h.saturating_sub(d);
+    if rows == 0 {
+        return f32::MAX;
     }
-    if rows == 0 { f32::MAX } else { sum as f32 / rows as f32 }
+    let sum: u64 = (0..rows).map(|y| a.row(y + d).iter().zip(b.row(y)).map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>()).sum();
+    sum as f32 / (rows as usize * a.blocks) as f32
 }
 
-/// `d`, or a neighbour that fits clearly better (where only moving bits are left to compare,
-/// none does, and `d` stays).
-fn sharpen(a: &Profile, b: &Profile, d: u32) -> u32 {
+/// The distance in `range` where `b` differs least from `a` (the smaller one on a tie). None when
+/// all of them compare the same: nothing on the frames to go by (a plain stretch of the page).
+fn closest(a: &Profile, b: &Profile, range: std::ops::RangeInclusive<u32>, min_overlap: u32) -> Option<u32> {
     let h = a.height.min(b.height);
-    let err = |c: u32| if c > 0 && c + MIN_OVERLAP <= h && fit(a, b, c, 1).is_some_and(|s| s >= MATCH) { error(a, b, c) } else { f32::MAX };
-    let here = err(d);
-    [d.saturating_sub(1), d + 1]
-        .into_iter()
-        .map(|c| (c, err(c)))
-        .filter(|&(_, e)| e < here * 0.7)
-        .min_by(|x, y| x.1.total_cmp(&y.1))
-        .map_or(d, |(c, _)| c)
+    let errs: Vec<(u32, f32)> = range.filter(|&d| d > 0 && d + min_overlap <= h).map(|d| (d, error(a, b, d))).collect();
+    let (d, lo) = errs.iter().copied().min_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)))?;
+    let hi = errs.iter().map(|e| e.1).fold(0.0f32, f32::max);
+    (hi - lo >= 0.5).then_some(d)
 }
 
-/// Same frame as far as the page goes (moving bits aside).
-fn same(a: &Profile, b: &Profile) -> bool {
-    let h = a.height.min(b.height);
-    let good = (0..h).filter(|&y| rows_match(a.row(y), b.row(y))).count() as u32;
-    good * 10 >= h * 9
-}
-
-/// The page is where it was (moving bits aside).
-pub fn looks_same(a: &RgbaImage, b: &RgbaImage) -> bool {
+/// The screen did not change, so the page is at its end. Two parts:
+/// - the page: rows where they were, allowing small moving bits (snow, a cursor);
+/// - the scrollbar column, compared closely: the page cannot draw there, and the scrollbar
+///   moves on any scroll, even where the page looks the same (one plain colour).
+pub fn still(a: &RgbaImage, b: &RgbaImage) -> bool {
+    if a.as_raw() == b.as_raw() {
+        return true;
+    }
     if a.dimensions() != b.dimensions() {
         return false;
     }
-    let x_end = a.width() - scrollbar_margin(a.width());
-    a.as_raw() == b.as_raw() || same(&Profile::new(a, x_end), &Profile::new(b, x_end))
-}
-
-/// The distance in `range` that fits best, if it fits well and better than not moving at all.
-fn search(a: &Profile, b: &Profile, range: std::ops::RangeInclusive<u32>) -> Option<u32> {
-    let still = fit(a, b, 0, 1).unwrap_or(0.0);
-    // A quick pass on every third row, then the close calls on every row (sampling can make a
-    // distance one row off look as good as the right one).
-    let mut quick: Vec<(u32, f32)> = range.filter(|&d| d > 0).filter_map(|d| fit(a, b, d, 3).map(|s| (d, s))).collect();
-    let top = quick.iter().map(|c| c.1).fold(0.0f32, f32::max);
-    quick.retain(|c| c.1 >= top - 0.1);
-    quick.sort_by(|x, y| y.1.total_cmp(&x.1));
-    quick.truncate(32);
-    let (d, s) = quick
-        .into_iter()
-        .filter_map(|(d, _)| fit(a, b, d, 1).map(|s| (d, s)))
-        .max_by(|x, y| x.1.total_cmp(&y.1).then_with(|| error(a, b, y.0).total_cmp(&error(a, b, x.0))))?;
-    (s >= MATCH && s > still + 0.1).then(|| sharpen(a, b, d))
-}
-
-/// What one step did.
-#[derive(Debug, PartialEq)]
-enum Moved {
-    /// The page did not move.
-    No,
-    /// Moved this far, seen on the frames.
-    Seen(u32),
-    /// Nothing on the frames to tell (a blank stretch): the computed distance.
-    Assumed(u32),
-}
-
-/// How far the page moved from `a` to `b` when `expected` rows were asked for.
-fn measure(a: &Profile, b: &Profile, a_img: &RgbaImage, b_img: &RgbaImage, expected: u32) -> Moved {
-    if a_img.as_raw() == b_img.as_raw() {
-        return Moved::No;
-    }
-    // Landed where computed (a row either way: the page may round the position differently).
-    if [expected.saturating_sub(1), expected, expected + 1].into_iter().any(|d| d > 0 && fit(a, b, d, 1).is_some_and(|s| s >= MATCH)) {
-        return Moved::Seen(sharpen(a, b, expected));
-    }
-    match fit(a, b, expected, 1) {
-        // Nothing to compare at that place (blank stretch of the page): trust the computation,
-        // unless the frame is unchanged apart from moving bits.
-        None if !same(a, b) => return Moved::Assumed(expected),
-        _ => {}
-    }
-    match search(a, b, 1..=a.height.saturating_sub(MIN_OVERLAP)) {
-        Some(d) => Moved::Seen(d),
-        None if same(a, b) => Moved::No,
-        // Changed, but it fits nowhere (the page swapped its content). Keep the computed place.
-        None => Moved::Assumed(expected),
-    }
+    let (w, h) = a.dimensions();
+    let x_end = w - scrollbar_margin(w);
+    let (pa, pb) = (Profile::new(a, x_end), Profile::new(b, x_end));
+    // Nothing was drawn again here, so the rows are the same to rounding: pale pages, whose
+    // bands differ by a few levels only, still show a move.
+    let page = (0..h).filter(|&y| rows_within(pa.row(y), pb.row(y), 2)).count() as u32;
+    let bar = |img: &RgbaImage, y: u32| {
+        let px = &img.as_raw()[(y * w + x_end) as usize * 4..(y * w + w) as usize * 4];
+        px.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 * 2 + p[1] as u32 * 5 + p[2] as u32) / 8).sum::<u32>() / (w - x_end)
+    };
+    let bar_same = (0..h).filter(|&y| bar(a, y).abs_diff(bar(b, y)) <= 2).count() as u32;
+    page * 10 >= h * 9 && bar_same * 20 >= h * 19
 }
 
 /// Waits for the page to finish scrolling after a wheel event and returns the frame. First
 /// waits (briefly) for the screen to change, then until two grabs in a row are the same as
 /// far as the page goes, at most `max_ms` in all. None = stop requested.
-fn settle<B: Backend + ?Sized>(b: &mut B, before: &RgbaImage, x_end: u32, max_ms: u32) -> Result<Option<RgbaImage>> {
+fn settle<B: Backend + ?Sized>(b: &mut B, before: &RgbaImage, max_ms: u32) -> Result<Option<RgbaImage>> {
     const POLL: u32 = 30;
     // Input reaches the page and smooth scrolling starts within this.
     const START: u64 = 250;
     let start = b.now_ms();
-    let mut prev: Option<(RgbaImage, Profile)> = None;
+    let mut prev: Option<RgbaImage> = None;
     loop {
         b.sleep_ms(POLL);
         if b.should_stop() {
@@ -259,13 +200,12 @@ fn settle<B: Backend + ?Sized>(b: &mut B, before: &RgbaImage, x_end: u32, max_ms
         if prev.is_none() && cur.as_raw() == before.as_raw() && waited < START {
             continue; // not started yet
         }
-        let p = Profile::new(&cur, x_end);
-        if let Some((prev_img, prev_p)) = &prev
-            && (prev_img.as_raw() == cur.as_raw() || same(prev_p, &p))
+        if let Some(prev_img) = &prev
+            && still(prev_img, &cur)
         {
             return Ok(Some(cur));
         }
-        prev = Some((cur, p));
+        prev = Some(cur);
     }
 }
 
@@ -281,7 +221,7 @@ pub fn run_loop<B: Backend + ?Sized>(b: &mut B, p: &LoopParams, sink: &mut dyn F
     let mut out = LoopOutcome::default();
     let first = b.grab()?;
     let x_end = first.width() - scrollbar_margin(first.width());
-    let first = match settle(b, &first, x_end, 400)? {
+    let first = match settle(b, &first, 400)? {
         Some(f) => f,
         None => {
             out.cancelled = true;
@@ -289,29 +229,34 @@ pub fn run_loop<B: Backend + ?Sized>(b: &mut B, p: &LoopParams, sink: &mut dyn F
         }
     };
     let view_h = first.height();
-    let mut last_p = Profile::new(&first, x_end);
-    sink(&first, 0)?;
-    out.offsets.push(0);
-    let mut last = first;
+    // A full-range comparison needs this much overlap to mean something.
+    let wide_overlap = (view_h / 8).max(MIN_OVERLAP);
 
-    // Notches per step, from the predicted distance; one notch when nothing is known.
+    // Notches per step, from the distance per notch; one notch when nothing is known.
     let notches_for = |ppn: f64| ((view_h as f64 * STEP_FRACTION as f64 / ppn.max(1.0)).floor() as u32).clamp(1, MAX_NOTCHES);
-    let mut ppn: Option<f64> = p.predicted_px_per_notch.map(f64::from).filter(|v| *v >= 1.0);
+    let predicted: Option<f64> = p.predicted_px_per_notch.map(f64::from).filter(|v| *v >= 1.0);
+    let mut ppn = predicted;
     let mut n = ppn.map_or(1, notches_for);
     let mut measured = false;
-    // A frame whose place is known for sure, and the notches sent up to it. Every place after
-    // it is computed from there (one notch is rarely a whole number of pixels, so places are
-    // not added up step by step), and the distance per notch is refined from there.
+    // A frame whose place is known, and the notches sent up to it. Every place after it is
+    // computed from there (a notch is rarely a whole number of pixels, so places are not added
+    // up step by step), and the distance per notch is refined from there.
     let mut anchor = (0u32, 0u64);
-    // Distances per notch that agree with every step seen since the anchor (a place is known
-    // to a row either way: the page may round or truncate it).
+    // Distances per notch that agree with every step seen since the anchor.
     let mut bounds = (0.0f64, f64::INFINITY);
-    let predicted = ppn;
     let mut notches = 0u64;
     let mut idle = 0;
 
+    // The newest frame is handed on only once the page has moved past it: the step that
+    // reached the bottom of the page moved less than asked, and is measured again at the end.
+    let mut last = first;
+    let mut last_p = Profile::new(&last, x_end);
+    let mut at = 0u32;
+    let mut prev: Option<(Profile, u32)> = None;
+    let mut last_step = 0u32;
+
     loop {
-        if *out.offsets.last().expect("first frame") + view_h >= p.max_height {
+        if at + view_h >= p.max_height {
             out.too_tall = true;
             break;
         }
@@ -320,80 +265,78 @@ pub fn run_loop<B: Backend + ?Sized>(b: &mut B, p: &LoopParams, sink: &mut dyn F
             break;
         }
         notches += u64::from(n);
-        let before = &last;
-        let Some(frame) = settle(b, before, x_end, SETTLE_MAX_MS)? else {
+        let Some(frame) = settle(b, &last, SETTLE_MAX_MS)? else {
             out.cancelled = true;
             break;
         };
-        let at = *out.offsets.last().expect("first frame");
-        let place = |ppn: f64| anchor.0 as f64 + (notches - anchor.1) as f64 * ppn;
-        let expected = ppn.map_or(0, |v| (place(v).round() as u32).saturating_sub(at));
-        let frame_p = Profile::new(&frame, x_end);
-        let moved = if expected == 0 || expected + MIN_OVERLAP > view_h {
-            // Distance unknown (or would leave no overlap): measure it.
-            match search(&last_p, &frame_p, 1..=view_h - MIN_OVERLAP) {
-                Some(d) => Moved::Seen(d),
-                None if before.as_raw() == frame.as_raw() || same(&last_p, &frame_p) => Moved::No,
-                // Changed, nothing to match it by: the computed place (if there is one).
-                None => Moved::Assumed(expected.max(1)),
+        if still(&last, &frame) {
+            // The screen did not change at all: the end of the page. Checked over a few steps
+            // in case the page was slow to move.
+            idle += 1;
+            if idle >= END_STEPS {
+                out.reached_end = true;
+                break;
             }
-        } else {
-            measure(&last_p, &frame_p, before, &frame, expected)
-        };
-        let d = match moved {
-            Moved::No => {
-                // The end of the page, or a stretch of one colour taller than the screen (frames
-                // look the same although the page moved, so the notches still count). A few
-                // steps in a row with no change is the end.
-                idle += 1;
-                if idle >= END_STEPS {
-                    out.reached_end = true;
-                    break;
-                }
-                continue;
-            }
-            Moved::Assumed(d) => d,
-            Moved::Seen(d) if !measured && d.abs_diff(expected) > 1 => {
-                // The first step that can be measured sets the distance per notch (the
-                // prediction was off: page zoom, another browser). A short first step is the end
-                // of a short page: the next step finds no movement anyway.
-                let v = d as f64 / n as f64;
-                ppn = Some(v);
-                n = notches_for(v);
-                anchor = (at + d, notches);
-                bounds = (0.0, f64::INFINITY);
-                d
-            }
-            Moved::Seen(d) if d.abs_diff(expected) > 1 => {
-                // Not where computed (the bottom of the page, or a wheel event went missing):
-                // known from here on.
-                anchor = (at + d, notches);
-                bounds = (0.0, f64::INFINITY);
-                d
-            }
-            Moved::Seen(d) => {
-                // Where computed, give or take the page's rounding. Narrow down the distance per
-                // notch: the prediction while it agrees, else the middle of what agrees.
-                let since = (notches - anchor.1) as f64;
-                let rel = (at + d - anchor.0) as f64;
-                bounds = (bounds.0.max((rel - 1.0) / since), bounds.1.min((rel + 1.0) / since));
-                ppn = match predicted {
-                    Some(v) if bounds.0 <= v && v <= bounds.1 => Some(v),
-                    _ if bounds.0 <= bounds.1 => Some((bounds.0 + bounds.1) / 2.0),
-                    _ => ppn,
-                };
-                d
-            }
-        };
-        if matches!(moved, Moved::Seen(_)) {
-            measured = true;
+            continue;
         }
         idle = 0;
-        sink(&frame, at + d)?;
-        out.offsets.push(at + d);
+        let frame_p = Profile::new(&frame, x_end);
+        let place = |ppn: f64| anchor.0 as f64 + (notches - anchor.1) as f64 * ppn;
+        let expected = ppn.map_or(0, |v| (place(v).round() as u32).saturating_sub(at));
+        let d = if !measured || expected == 0 || expected + MIN_OVERLAP > view_h {
+            // Distance not known yet: look over the whole frame.
+            match closest(&last_p, &frame_p, 1..=view_h, wide_overlap) {
+                Some(d) => {
+                    measured = true;
+                    if d.abs_diff(expected) > 2 {
+                        // The prediction was off (page zoom, another browser): measured here.
+                        let v = d as f64 / n as f64;
+                        ppn = Some(v);
+                        n = notches_for(v);
+                        anchor = (at + d, notches);
+                        bounds = (0.0, f64::INFINITY);
+                    }
+                    d
+                }
+                None => expected.max(1),
+            }
+        } else {
+            // Where computed, give or take the page's rounding.
+            match closest(&last_p, &frame_p, expected.saturating_sub(2)..=expected + 2, MIN_OVERLAP) {
+                Some(d) => {
+                    // Narrow down the distance per notch: the prediction while it agrees,
+                    // else the middle of what agrees.
+                    let since = (notches - anchor.1) as f64;
+                    let rel = (at + d - anchor.0) as f64;
+                    bounds = (bounds.0.max((rel - 1.0) / since), bounds.1.min((rel + 1.0) / since));
+                    ppn = match predicted {
+                        Some(v) if bounds.0 <= v && v <= bounds.1 => Some(v),
+                        _ if bounds.0 <= bounds.1 => Some((bounds.0 + bounds.1) / 2.0),
+                        _ => ppn,
+                    };
+                    d
+                }
+                // A plain stretch: nothing to check against, the computed place.
+                None => expected,
+            }
+        };
+        sink(&last, at)?;
+        out.offsets.push(at);
+        prev = Some((std::mem::replace(&mut last_p, frame_p), at));
         last = frame;
-        last_p = frame_p;
+        at += d;
+        last_step = d;
     }
+    // The last frame: at the end of the page it may have moved less than asked. Where it
+    // differs least from the one before (it cannot have moved further than asked).
+    if out.reached_end
+        && let Some((prev_p, prev_at)) = &prev
+        && let Some(d) = closest(prev_p, &last_p, 1..=last_step, MIN_OVERLAP)
+    {
+        at = prev_at + d;
+    }
+    sink(&last, at)?;
+    out.offsets.push(at);
     out.px_per_notch = ppn.filter(|_| measured).map(|v| v as f32);
     Ok(out)
 }
@@ -439,6 +382,9 @@ mod tests {
         now: u64,
         wheels: u32,
         truncate: bool,
+        scrollbar: bool,
+        /// Draw the page at fractional positions, as Chrome does: rows blend into the next.
+        subpixel: bool,
     }
 
     impl Fake {
@@ -453,9 +399,33 @@ mod tests {
             let top = if self.truncate { self.pos.floor() } else { self.pos.round() } as u32;
             let w = self.page.width();
             let mut f = image::imageops::crop_imm(&self.page, 0, top, w, self.view_h).to_image();
+            let frac = self.pos - self.pos.floor();
+            if self.subpixel && frac > 0.0 {
+                let base = self.pos.floor() as u32;
+                for y in 0..self.view_h {
+                    let next = (base + y + 1).min(self.page.height() - 1);
+                    for x in 0..w {
+                        let (p, q) = (self.page.get_pixel(x, base + y), self.page.get_pixel(x, next));
+                        let c = |i: usize| (p[i] as f64 * (1.0 - frac) + q[i] as f64 * frac).round() as u8;
+                        f.put_pixel(x, y, Rgba([c(0), c(1), c(2), 255]));
+                    }
+                }
+            }
             for y in 0..self.header.min(self.view_h) {
                 for x in 0..w {
                     f.put_pixel(x, y, Rgba([200, 30, 30, 255]));
+                }
+            }
+            if self.scrollbar {
+                // Chrome's scrollbar: a 12 px column, the thumb where the view is on the page.
+                let ph = self.page.height() as f64;
+                let t0 = (top as f64 / ph * self.view_h as f64) as u32;
+                let t1 = t0 + ((self.view_h as f64 / ph * self.view_h as f64) as u32).max(20);
+                for y in 0..self.view_h {
+                    let c = if (t0..t1).contains(&y) { 140 } else { 241 };
+                    for x in w - 12..w {
+                        f.put_pixel(x, y, Rgba([c, c, c, 255]));
+                    }
                 }
             }
             if self.snow {
@@ -491,7 +461,7 @@ mod tests {
     }
 
     fn fake(ppn: f64, header: u32, snow: bool) -> Fake {
-        Fake { page: page(400, 9000), view_h: 700, header, ppn, pos: 0.0, snow, grabs: 0, now: 0, wheels: 0, truncate: false }
+        Fake { page: page(400, 9000), view_h: 700, header, ppn, pos: 0.0, snow, grabs: 0, now: 0, wheels: 0, truncate: false, scrollbar: false, subpixel: false }
     }
 
     fn check(f: &Fake, r: &Run) {
@@ -603,5 +573,36 @@ mod tests {
         let r = run(&mut f, Some(208.333));
         check(&f, &r);
         assert!(r.joined.frames > 100);
+    }
+
+    #[test]
+    fn faint_page_is_followed_to_the_end() {
+        // Like the ruler test page: pale colour bands 1000 rows tall, a faint tick every 100
+        // rows at the edges, a small label at each band. Mostly one colour row to row.
+        let pale = [[240, 230, 230], [240, 236, 210], [236, 246, 226], [216, 240, 214], [226, 240, 246]];
+        let mut f = fake(208.333, 0, false);
+        f.page = RgbaImage::from_fn(600, 20_000, |x, y| {
+            let c = pale[(y / 1000) as usize % pale.len()];
+            let tick = y % 100 == 0 && !(40..560).contains(&x);
+            let label = y % 1000 < 30 && (60..140).contains(&x) && (x / 4 + y / 3 + y / 1000 * 5) % 3 == 0;
+            let edge = y % 1000 < 2;
+            // The page ends in a dark block with some text, as the real one does.
+            let end = y >= 20_000 - 160;
+            let end_text = end && (200..400).contains(&x) && (y / 3 + x / 5) % 4 == 0;
+            if end_text { Rgba([250, 250, 250, 255]) } else if end { Rgba([17, 17, 17, 255]) } else if tick || label || edge { Rgba([90, 90, 90, 255]) } else { Rgba([c[0], c[1], c[2], 255]) }
+        });
+        f.view_h = 900;
+        f.scrollbar = true;
+        f.subpixel = true;
+        let r = run(&mut f, Some(208.333));
+        check(&f, &r);
+        use crate::store::RowSource;
+        assert_eq!(r.store.height(), 20_000);
+        // The dark line at the top of every band lands on its row, give or take the blend.
+        for band in [1u32, 7, 15, 19] {
+            let y = band * 1000;
+            let dark = |y: u32| r.store.row(y)[300 * 4] < 160;
+            assert!(dark(y) || dark(y + 1) || dark(y - 1), "band line {y}");
+        }
     }
 }
