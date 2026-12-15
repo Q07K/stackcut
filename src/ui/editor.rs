@@ -1,0 +1,1064 @@
+//! The editor: a tall-image timeline you can cut, trim and pad, at any zoom.
+//!
+//! Positions are row *boundaries* (the line between two rows), like edit points on a video
+//! timeline: the playhead is where a blank is inserted, and the in/out points bound a cut.
+
+use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2};
+
+use super::tiles::{MAX_LEVEL, TILE_COLS, TILE_ROWS, TileCache, TileKey};
+use crate::edl::{EditMark, EditedView, Edl, Segment, detect_side_margins};
+use crate::project::Document;
+use crate::store::RowSource;
+
+pub const MIN_ZOOM: f32 = 0.002;
+pub const MAX_ZOOM: f32 = 64.0;
+const RULER_W: f32 = 64.0;
+const MINIMAP_W: f32 = 72.0;
+
+pub enum Action {
+    None,
+    Save,
+    Export,
+}
+
+/// Which side of the horizontal crop the arrow keys move.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CropEdge {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CropDrag {
+    Edge(CropEdge),
+    /// Dragging out a new kept range from this column.
+    Range(u32),
+}
+
+pub struct Editor {
+    pub doc: Document,
+    undo: Vec<Edl>,
+    redo: Vec<Edl>,
+    /// Physical screen pixels per image pixel (1.0 = 100%).
+    pub zoom: f32,
+    scroll_y: f64,
+    scroll_x: f64,
+    pub playhead: u32,
+    pub in_pt: Option<u32>,
+    pub out_pt: Option<u32>,
+    drag_anchor: Option<u32>,
+    pub blank_height: u32,
+    pub blank_color: Color32,
+    fit_pending: bool,
+    pub dirty: bool,
+    hover_row: Option<u32>,
+    canvas_rows: f64,
+    canvas_w_px: f32,
+    /// Side-crop mode: the whole width is shown with handles at the kept edges.
+    pub crop_mode: bool,
+    crop_drag: Option<CropDrag>,
+    crop_focus: CropEdge,
+    /// True while one drag or typed value is changing the crop, so it becomes one undo step.
+    crop_gesture: bool,
+}
+
+impl Editor {
+    pub fn new(doc: Document) -> Self {
+        Self {
+            doc,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            zoom: 1.0,
+            scroll_y: 0.0,
+            scroll_x: 0.0,
+            playhead: 0,
+            in_pt: None,
+            out_pt: None,
+            drag_anchor: None,
+            blank_height: 40,
+            blank_color: Color32::WHITE,
+            fit_pending: true,
+            dirty: false,
+            hover_row: None,
+            canvas_rows: 1000.0,
+            canvas_w_px: 1000.0,
+            crop_mode: false,
+            crop_drag: None,
+            crop_focus: CropEdge::Left,
+            crop_gesture: false,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        self.doc.edl.height()
+    }
+
+    pub fn width(&self) -> u32 {
+        self.doc.view().width()
+    }
+
+    /// Width of the widest source, before any side crop.
+    pub fn full_width(&self) -> u32 {
+        self.doc.stores.iter().map(|s| s.width()).max().unwrap_or(1)
+    }
+
+    /// The kept columns `[x0, x1)` of the sources.
+    pub fn crop_bounds(&self) -> (u32, u32) {
+        self.doc.edl.crop_bounds(self.full_width())
+    }
+
+    /// Source columns drawn on the canvas: everything in crop mode, else the kept columns.
+    fn shown_x(&self) -> (u32, u32) {
+        if self.crop_mode { (0, self.full_width()) } else { self.crop_bounds() }
+    }
+
+    fn shown_width(&self) -> u32 {
+        let (a, b) = self.shown_x();
+        b - a
+    }
+
+    /// After the shown columns change, keeps the same source column under the same screen spot.
+    fn keep_view(&mut self, old_x0: u32) {
+        let new_x0 = self.shown_x().0;
+        self.scroll_x += old_x0 as f64 - new_x0 as f64;
+        self.clamp_scroll();
+    }
+
+    pub fn selection(&self) -> Option<(u32, u32)> {
+        match (self.in_pt, self.out_pt) {
+            (Some(a), Some(b)) if a != b => Some((a.min(b), a.max(b))),
+            _ => None,
+        }
+    }
+
+    fn apply(&mut self, f: impl FnOnce(&mut Edl)) {
+        let old_x0 = self.shown_x().0;
+        self.crop_gesture = false;
+        let before = self.doc.edl.clone();
+        f(&mut self.doc.edl);
+        if self.doc.edl != before {
+            self.undo.push(before);
+            self.redo.clear();
+            self.dirty = true;
+        }
+        self.clamp();
+        self.keep_view(old_x0);
+    }
+
+    fn clamp(&mut self) {
+        let h = self.height();
+        self.playhead = self.playhead.min(h);
+        self.in_pt = self.in_pt.map(|v| v.min(h));
+        self.out_pt = self.out_pt.map(|v| v.min(h));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        let old_x0 = self.shown_x().0;
+        self.crop_gesture = false;
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.doc.edl, prev));
+            self.dirty = true;
+            self.clamp();
+            self.keep_view(old_x0);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        let old_x0 = self.shown_x().0;
+        self.crop_gesture = false;
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.doc.edl, next));
+            self.dirty = true;
+            self.clamp();
+            self.keep_view(old_x0);
+        }
+    }
+
+    pub fn cut_selection(&mut self) {
+        if let Some((a, b)) = self.selection() {
+            self.apply(|e| e.cut(a, b));
+            self.playhead = a;
+            self.in_pt = None;
+            self.out_pt = None;
+        }
+    }
+
+    pub fn trim_above(&mut self) {
+        let p = self.playhead;
+        self.apply(|e| e.trim_top(p));
+        self.playhead = 0;
+        self.in_pt = None;
+        self.out_pt = None;
+        self.scroll_y = 0.0;
+    }
+
+    pub fn trim_below(&mut self) {
+        let p = self.playhead;
+        self.apply(|e| e.trim_bottom(p));
+        self.in_pt = None;
+        self.out_pt = None;
+    }
+
+    pub fn insert_blank(&mut self) {
+        let (p, h, c) = (self.playhead, self.blank_height, self.blank_color.to_srgba_unmultiplied());
+        self.apply(|e| e.insert_blank(p, h, c));
+    }
+
+    /// Turns side-crop mode on or off. In crop mode the whole width is shown.
+    pub fn set_crop_mode(&mut self, on: bool) {
+        if self.crop_mode == on {
+            return;
+        }
+        let old_x0 = self.shown_x().0;
+        self.end_crop_gesture();
+        self.crop_drag = None;
+        self.crop_mode = on;
+        self.keep_view(old_x0);
+        self.fit_pending = true;
+    }
+
+    /// Sets the kept columns as one undo step.
+    pub fn set_crop(&mut self, x0: u32, x1: u32) {
+        let full = self.full_width();
+        self.apply(|e| e.set_crop(x0, x1, full));
+    }
+
+    /// Changes the kept columns during a drag or while a value is being typed; the whole
+    /// gesture becomes one undo step (finish it with [`Self::end_crop_gesture`]).
+    pub fn set_crop_gesture(&mut self, x0: u32, x1: u32) {
+        let full = self.full_width();
+        if !self.crop_gesture {
+            self.undo.push(self.doc.edl.clone());
+            self.redo.clear();
+            self.crop_gesture = true;
+        }
+        let old_x0 = self.shown_x().0;
+        self.doc.edl.set_crop(x0, x1, full);
+        self.dirty = true;
+        self.keep_view(old_x0);
+    }
+
+    pub fn end_crop_gesture(&mut self) {
+        if self.crop_gesture {
+            self.crop_gesture = false;
+            // A gesture that ended where it started leaves no undo step.
+            if self.undo.last() == Some(&self.doc.edl) {
+                self.undo.pop();
+            }
+        }
+    }
+
+    /// Moves the focused crop edge by `delta` columns (one undo step).
+    pub fn nudge_crop(&mut self, delta: i64) {
+        let full = self.full_width() as i64;
+        let (x0, x1) = self.crop_bounds();
+        let (x0, x1) = (x0 as i64, x1 as i64);
+        let (a, b) = match self.crop_focus {
+            CropEdge::Left => ((x0 + delta).clamp(0, x1 - 1), x1),
+            CropEdge::Right => (x0, (x1 + delta).clamp(x0 + 1, full)),
+        };
+        self.set_crop(a as u32, b as u32);
+    }
+
+    pub fn set_crop_focus(&mut self, e: CropEdge) {
+        self.crop_focus = e;
+    }
+
+    /// Finds plain margins at the left and right (columns of one colour on every sampled row)
+    /// and crops them. Returns the kept columns, or None when there are no margins.
+    pub fn auto_crop_margins(&mut self) -> Option<(u32, u32)> {
+        let mut edl = self.doc.edl.clone();
+        edl.crop_x = None;
+        let view = EditedView::new(&self.doc.stores, &edl);
+        let h = view.height();
+        if h == 0 {
+            return None;
+        }
+        let n = 512u32.min(h);
+        let rows = (0..n).map(|i| (i as u64 * (h - 1) as u64 / (n - 1).max(1) as u64) as u32);
+        let (x0, x1) = detect_side_margins(&view, rows)?;
+        if x1 <= x0 {
+            return None;
+        }
+        self.set_crop(x0, x1);
+        Some((x0, x1))
+    }
+
+    pub fn restore_mark(&mut self, m: EditMark) {
+        self.apply(|e| e.restore(&m));
+    }
+
+    pub fn jump_to(&mut self, row: u32) {
+        self.playhead = row.min(self.height());
+        self.scroll_y = row as f64 - self.canvas_rows * 0.3;
+        self.clamp_scroll();
+    }
+
+    pub fn set_zoom(&mut self, z: f32, anchor_row: Option<f64>) {
+        let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        let anchor = anchor_row.unwrap_or(self.scroll_y + self.canvas_rows / 2.0);
+        let frac = (anchor - self.scroll_y) / self.canvas_rows.max(1.0);
+        self.canvas_rows *= (self.zoom / z) as f64;
+        self.zoom = z;
+        self.scroll_y = anchor - frac * self.canvas_rows;
+        self.clamp_scroll();
+    }
+
+    pub fn zoom_step(&mut self, up: bool) {
+        // 1, 2, 3, 4, 6, 8 ... style steps.
+        let f = if up { 2f32.powf(0.5) } else { 2f32.powf(-0.5) };
+        let mut z = self.zoom * f;
+        if (z - z.round()).abs() < 0.08 && z >= 1.0 {
+            z = z.round();
+        }
+        self.set_zoom(z, None);
+    }
+
+    pub fn fit_width(&mut self) {
+        self.fit_pending = true;
+    }
+
+    fn clamp_scroll(&mut self) {
+        let h = self.height() as f64;
+        let max = (h - self.canvas_rows * 0.5).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(-self.canvas_rows * 0.25, max.max(0.0));
+        let w = self.shown_width() as f64;
+        let cols = self.canvas_w_px as f64 / self.zoom as f64;
+        self.scroll_x = if cols >= w { -(cols - w) / 2.0 } else { self.scroll_x.clamp(0.0, w - cols) };
+    }
+
+    /// Keyboard shortcuts. Returns a request for the app (save/export).
+    pub fn handle_keys(&mut self, ctx: &egui::Context) -> Action {
+        if ctx.egui_wants_keyboard_input() {
+            return Action::None;
+        }
+        let mut action = Action::None;
+        ctx.input_mut(|i| {
+            let shift = i.modifiers.shift;
+            let step = if i.modifiers.ctrl { 100 } else if shift { 10 } else { 1 };
+            let cmd = egui::Modifiers::COMMAND;
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y) {
+                self.redo();
+            }
+            if i.consume_key(cmd, Key::Z) {
+                self.undo();
+            }
+            if i.consume_key(cmd, Key::S) {
+                action = Action::Save;
+            }
+            if i.consume_key(cmd, Key::E) {
+                action = Action::Export;
+            }
+            if i.consume_key(cmd, Key::Num0) {
+                self.fit_width();
+            }
+            if i.consume_key(cmd, Key::Num1) {
+                self.set_zoom(1.0, Some(self.playhead as f64));
+            }
+            if i.consume_key(cmd, Key::Equals) || i.consume_key(cmd, Key::Plus) {
+                self.zoom_step(true);
+            }
+            if i.consume_key(cmd, Key::Minus) {
+                self.zoom_step(false);
+            }
+            let h = self.height();
+            let mut moved = false;
+            if i.key_pressed(Key::ArrowUp) {
+                self.playhead = self.playhead.saturating_sub(step);
+                moved = true;
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                self.playhead = (self.playhead + step).min(h);
+                moved = true;
+            }
+            if i.key_pressed(Key::Home) {
+                self.playhead = 0;
+                moved = true;
+            }
+            if i.key_pressed(Key::End) {
+                self.playhead = h;
+                moved = true;
+            }
+            if i.key_pressed(Key::PageUp) {
+                self.scroll_y -= self.canvas_rows * 0.9;
+            }
+            if i.key_pressed(Key::PageDown) {
+                self.scroll_y += self.canvas_rows * 0.9;
+            }
+            if i.key_pressed(Key::I) && i.modifiers.is_none() {
+                self.in_pt = Some(self.playhead);
+            }
+            if i.key_pressed(Key::O) && i.modifiers.is_none() {
+                self.out_pt = Some(self.playhead);
+            }
+            if i.key_pressed(Key::C) && i.modifiers.is_none() {
+                self.set_crop_mode(!self.crop_mode);
+            } else if self.crop_mode {
+                if i.consume_key(egui::Modifiers::NONE, Key::Tab) {
+                    self.crop_focus = match self.crop_focus {
+                        CropEdge::Left => CropEdge::Right,
+                        CropEdge::Right => CropEdge::Left,
+                    };
+                }
+                if i.key_pressed(Key::ArrowLeft) {
+                    self.nudge_crop(-(step as i64));
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    self.nudge_crop(step as i64);
+                }
+                if i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape) {
+                    self.set_crop_mode(false);
+                }
+            } else if i.key_pressed(Key::Escape) {
+                self.in_pt = None;
+                self.out_pt = None;
+            }
+            if (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) || i.key_pressed(Key::X)) && !i.modifiers.ctrl {
+                self.cut_selection();
+            }
+            if i.key_pressed(Key::B) && i.modifiers.is_none() {
+                self.insert_blank();
+            }
+            if moved {
+                // Keep the playhead on screen.
+                let p = self.playhead as f64;
+                if p < self.scroll_y || p > self.scroll_y + self.canvas_rows {
+                    self.scroll_y = p - self.canvas_rows * 0.5;
+                } else if p > self.scroll_y + self.canvas_rows * 0.95 {
+                    self.scroll_y = p - self.canvas_rows * 0.95;
+                } else if p < self.scroll_y + self.canvas_rows * 0.05 {
+                    self.scroll_y = p - self.canvas_rows * 0.05;
+                }
+            }
+        });
+        self.clamp();
+        action
+    }
+
+    /// Draws the ruler, the canvas and the minimap into `rect`, and handles the mouse.
+    pub fn show_canvas(&mut self, ui: &mut egui::Ui, tiles: &mut TileCache) {
+        let full = ui.available_rect_before_wrap();
+        let ppp = ui.ctx().pixels_per_point();
+        let ruler = Rect::from_min_max(full.min, pos2(full.left() + RULER_W, full.bottom()));
+        let minimap = Rect::from_min_max(pos2(full.right() - MINIMAP_W, full.top()), full.max);
+        let canvas = Rect::from_min_max(pos2(ruler.right(), full.top()), pos2(minimap.left() - 4.0, full.bottom()));
+        ui.allocate_rect(full, Sense::hover());
+        ui.painter().rect_filled(full, 0.0, ui.visuals().panel_fill);
+        tiles.set_sources(&self.doc.stores);
+
+        self.canvas_w_px = canvas.width() * ppp;
+        if self.fit_pending && self.shown_width() > 0 {
+            self.zoom = (canvas.width() * ppp / self.shown_width() as f32).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.fit_pending = false;
+        }
+        let s = self.zoom / ppp; // points per image px
+        self.canvas_rows = canvas.height() as f64 / s as f64;
+        self.clamp_scroll();
+
+        // ---- mouse on the canvas
+        let resp = ui.interact(canvas, ui.scope_id().with("canvas"), Sense::click_and_drag());
+        let row_at = |y: f32, scroll_y: f64| scroll_y + (y - canvas.top()) as f64 / s as f64;
+        let h = self.height();
+        let boundary = |y: f32, scroll_y: f64| row_at(y, scroll_y).round().clamp(0.0, h as f64) as u32;
+        self.hover_row = resp.hover_pos().map(|p| row_at(p.y, self.scroll_y).floor().max(0.0) as u32).filter(|&r| r < h);
+        if resp.hovered() {
+            let (scroll, zoom_delta, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+            if zoom_delta != 1.0 {
+                let anchor = pointer.map(|p| row_at(p.y, self.scroll_y));
+                self.set_zoom(self.zoom * zoom_delta, anchor);
+            } else if scroll != Vec2::ZERO {
+                self.scroll_y -= (scroll.y / s) as f64;
+                self.scroll_x -= (scroll.x / s) as f64;
+                self.clamp_scroll();
+            }
+        }
+        let s = self.zoom / ppp;
+        if self.crop_mode {
+            self.crop_mouse(ui, &resp, canvas, s);
+        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let b = boundary(p.y, self.scroll_y);
+                self.drag_anchor = Some(b);
+                self.in_pt = Some(b);
+                self.out_pt = None;
+                self.playhead = b;
+            }
+        }
+        if !self.crop_mode && resp.dragged_by(egui::PointerButton::Primary) {
+            if let (Some(a), Some(p)) = (self.drag_anchor, resp.interact_pointer_pos()) {
+                // Auto-scroll near the edges.
+                if p.y < canvas.top() + 12.0 {
+                    self.scroll_y -= 20.0 / s as f64;
+                } else if p.y > canvas.bottom() - 12.0 {
+                    self.scroll_y += 20.0 / s as f64;
+                }
+                self.clamp_scroll();
+                let b = boundary(p.y.clamp(canvas.top(), canvas.bottom()), self.scroll_y);
+                self.in_pt = Some(a.min(b));
+                self.out_pt = Some(a.max(b));
+                self.playhead = b;
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            self.drag_anchor = None;
+        }
+        if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+            let d = resp.drag_delta();
+            self.scroll_y -= (d.y / s) as f64;
+            self.scroll_x -= (d.x / s) as f64;
+            self.clamp_scroll();
+        }
+        if !self.crop_mode && resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.playhead = boundary(p.y, self.scroll_y);
+                self.in_pt = None;
+                self.out_pt = None;
+            }
+        }
+
+        // ---- paint the canvas
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, 0.0, checker_bg(ui));
+        let level = level_for(self.zoom);
+        let view = ViewXf {
+            origin: canvas.min,
+            sx: s,
+            sy: s,
+            scroll_x: self.scroll_x,
+            scroll_y: self.scroll_y,
+            rows: self.canvas_rows,
+            cols: canvas.width() as f64 / s as f64,
+            level,
+        };
+        paint_document(&painter, ui.ctx(), tiles, &self.doc, self.shown_x(), &view);
+
+        if self.zoom >= 8.0 {
+            self.paint_pixel_grid(&painter, canvas, s);
+        }
+        self.paint_overlays(&painter, canvas, s);
+        if self.crop_mode {
+            self.paint_crop(&painter, canvas, s);
+        }
+        self.paint_ruler(ui, ruler, s);
+        self.show_minimap(ui, tiles, minimap, canvas);
+    }
+
+    /// Screen x of source column `col` (crop mode shows source column 0 at image column 0).
+    fn x_screen(&self, canvas: Rect, s: f32, col: f64) -> f32 {
+        canvas.left() + ((col - self.shown_x().0 as f64 - self.scroll_x) * s as f64) as f32
+    }
+
+    /// Source column boundary under screen x.
+    fn col_at(&self, canvas: Rect, s: f32, x: f32) -> u32 {
+        let c = self.scroll_x + self.shown_x().0 as f64 + (x - canvas.left()) as f64 / s as f64;
+        c.round().clamp(0.0, self.full_width() as f64) as u32
+    }
+
+    /// Mouse in crop mode: drag a yellow edge, or drag out a new kept range anywhere else.
+    fn crop_mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, canvas: Rect, s: f32) {
+        const GRAB: f32 = 7.0;
+        let (x0, x1) = self.crop_bounds();
+        let (sx0, sx1) = (self.x_screen(canvas, s, x0 as f64), self.x_screen(canvas, s, x1 as f64));
+        let near = |x: f32| -> Option<CropEdge> {
+            let (d0, d1) = ((x - sx0).abs(), (x - sx1).abs());
+            if d0 <= GRAB && d0 <= d1 {
+                Some(CropEdge::Left)
+            } else if d1 <= GRAB {
+                Some(CropEdge::Right)
+            } else {
+                None
+            }
+        };
+        if let Some(p) = resp.hover_pos()
+            && (near(p.x).is_some() || self.crop_drag.is_some())
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.crop_drag = Some(match near(p.x) {
+                Some(e) => {
+                    self.crop_focus = e;
+                    CropDrag::Edge(e)
+                }
+                None => CropDrag::Range(self.col_at(canvas, s, p.x)),
+            });
+        }
+        if resp.dragged_by(egui::PointerButton::Primary)
+            && let (Some(drag), Some(p)) = (self.crop_drag, resp.interact_pointer_pos())
+        {
+            // Auto-scroll sideways near the edges.
+            if p.x < canvas.left() + 12.0 {
+                self.scroll_x -= 20.0 / s as f64;
+            } else if p.x > canvas.right() - 12.0 {
+                self.scroll_x += 20.0 / s as f64;
+            }
+            self.clamp_scroll();
+            let c = self.col_at(canvas, s, p.x.clamp(canvas.left(), canvas.right()));
+            let (x0, x1) = self.crop_bounds();
+            match drag {
+                CropDrag::Edge(CropEdge::Left) => self.set_crop_gesture(c.min(x1 - 1), x1),
+                CropDrag::Edge(CropEdge::Right) => self.set_crop_gesture(x0, c.max(x0 + 1)),
+                CropDrag::Range(a) if a != c => {
+                    self.crop_focus = if c < a { CropEdge::Left } else { CropEdge::Right };
+                    self.set_crop_gesture(a.min(c), a.max(c));
+                }
+                CropDrag::Range(_) => {}
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            self.crop_drag = None;
+            self.end_crop_gesture();
+        }
+    }
+
+    /// Crop mode: dims the columns that will be removed and draws the kept edges.
+    fn paint_crop(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
+        let full = self.full_width();
+        let (x0, x1) = self.crop_bounds();
+        let (sx0, sx1) = (self.x_screen(canvas, s, x0 as f64), self.x_screen(canvas, s, x1 as f64));
+        let (img_l, img_r) = (self.x_screen(canvas, s, 0.0), self.x_screen(canvas, s, full as f64));
+        let y_top = self.y_screen(canvas, s, 0.0).max(canvas.top());
+        let y_bot = self.y_screen(canvas, s, self.height() as f64).min(canvas.bottom());
+        let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 150);
+        if sx0 > img_l {
+            painter.rect_filled(Rect::from_min_max(pos2(img_l, y_top), pos2(sx0, y_bot)), 0.0, dim);
+        }
+        if img_r > sx1 {
+            painter.rect_filled(Rect::from_min_max(pos2(sx1, y_top), pos2(img_r, y_bot)), 0.0, dim);
+        }
+        let yellow = Color32::from_rgb(255, 200, 0);
+        for (x, edge) in [(sx0, CropEdge::Left), (sx1, CropEdge::Right)] {
+            let w = if edge == self.crop_focus { 3.0 } else { 2.0 };
+            painter.line_segment([pos2(x, canvas.top()), pos2(x, canvas.bottom())], Stroke::new(w, yellow));
+            // Grip in the middle of the edge.
+            let mid = canvas.center().y;
+            painter.rect_filled(Rect::from_center_size(pos2(x, mid), Vec2::new(8.0, 36.0)), 3.0, yellow);
+        }
+        // Labels.
+        let font = FontId::proportional(13.0);
+        let bg = Color32::from_rgba_unmultiplied(20, 20, 20, 210);
+        let label = |pos: Pos2, align: Align2, text: String, focused: bool| {
+            let galley = painter.layout_no_wrap(text, font.clone(), if focused { yellow } else { Color32::WHITE });
+            let r = align.anchor_size(pos, galley.size()).expand(4.0);
+            painter.rect_filled(r, 4.0, bg);
+            painter.galley(r.min + Vec2::splat(4.0), galley, Color32::WHITE);
+        };
+        let y = canvas.top() + 34.0;
+        label(pos2(sx0 + 6.0, y), Align2::LEFT_TOP, format!("왼쪽 {} px 자름", fmt_int(x0 as u64)), self.crop_focus == CropEdge::Left);
+        label(pos2(sx1 - 6.0, y), Align2::RIGHT_TOP, format!("오른쪽 {} px 자름", fmt_int((full - x1) as u64)), self.crop_focus == CropEdge::Right);
+        label(pos2((sx0 + sx1) / 2.0, y + 26.0), Align2::CENTER_TOP, format!("남는 폭 {} px", fmt_int((x1 - x0) as u64)), false);
+        // Banner.
+        label(
+            pos2(canvas.center().x, canvas.top() + 6.0),
+            Align2::CENTER_TOP,
+            "양옆 자르기 — 노란 선을 끌거나, 남길 폭을 드래그하세요 · ←→ 선택한 선 1px (Shift 10, Ctrl 100) · Tab 선 바꾸기 · Enter 완료".into(),
+            false,
+        );
+    }
+
+    fn y_screen(&self, canvas: Rect, s: f32, row: f64) -> f32 {
+        canvas.top() + ((row - self.scroll_y) * s as f64) as f32
+    }
+
+    fn paint_pixel_grid(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
+        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 70));
+        let r0 = self.scroll_y.floor().max(0.0) as u32;
+        let r1 = ((self.scroll_y + self.canvas_rows).ceil() as u32).min(self.height());
+        let x_left = canvas.left() + ((0.0 - self.scroll_x) * s as f64) as f32;
+        let x_right = x_left + self.shown_width() as f32 * s;
+        for r in r0..=r1 {
+            let y = self.y_screen(canvas, s, r as f64);
+            painter.line_segment([pos2(x_left.max(canvas.left()), y), pos2(x_right.min(canvas.right()), y)], stroke);
+        }
+        let c0 = self.scroll_x.floor().max(0.0) as u32;
+        let c1 = ((self.scroll_x + canvas.width() as f64 / s as f64).ceil() as u32).min(self.shown_width());
+        let y_top = self.y_screen(canvas, s, 0.0).max(canvas.top());
+        let y_bot = self.y_screen(canvas, s, self.height() as f64).min(canvas.bottom());
+        for c in c0..=c1 {
+            let x = canvas.left() + ((c as f64 - self.scroll_x) * s as f64) as f32;
+            painter.line_segment([pos2(x, y_top), pos2(x, y_bot)], stroke);
+        }
+    }
+
+    fn paint_overlays(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
+        let heights = self.doc.source_heights();
+        // Edit points: where rows were cut out.
+        for m in self.doc.edl.marks(&heights) {
+            if let EditMark::Cut { at, .. } = m {
+                let y = self.y_screen(canvas, s, at as f64);
+                if y >= canvas.top() - 2.0 && y <= canvas.bottom() + 2.0 {
+                    painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, Color32::from_rgb(220, 40, 200)));
+                    painter.text(pos2(canvas.left() + 4.0, y - 2.0), Align2::LEFT_BOTTOM, "✂", FontId::proportional(13.0), Color32::from_rgb(220, 40, 200));
+                }
+            }
+        }
+        // Stitch seams that deserve a look.
+        if let Some(st) = &self.doc.stitch {
+            for &(seam, conf) in &st.seams {
+                let amb = st.ambiguous.contains(&seam);
+                if conf >= 0.9 && !amb {
+                    continue;
+                }
+                if let Some(out) = self.doc.edl.output_row_of(0, seam) {
+                    let y = self.y_screen(canvas, s, out as f64);
+                    if y >= canvas.top() && y <= canvas.bottom() {
+                        let c = Color32::from_rgb(255, 140, 0);
+                        dashed_hline(painter, canvas.left(), canvas.right(), y, c);
+                        painter.text(pos2(canvas.right() - 4.0, y - 2.0), Align2::RIGHT_BOTTOM, "이음매 확인", FontId::proportional(12.0), c);
+                    }
+                }
+            }
+        }
+        // Selection.
+        if let Some((a, b)) = self.selection() {
+            let r = Rect::from_x_y_ranges(canvas.x_range(), self.y_screen(canvas, s, a as f64)..=self.y_screen(canvas, s, b as f64));
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(60, 130, 255, 60));
+            painter.line_segment([r.left_top(), r.right_top()], Stroke::new(1.5, Color32::from_rgb(60, 130, 255)));
+            painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.5, Color32::from_rgb(60, 130, 255)));
+        } else if let Some(p) = self.in_pt.or(self.out_pt) {
+            let y = self.y_screen(canvas, s, p as f64);
+            painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, Color32::from_rgb(60, 130, 255)));
+        }
+        // Playhead.
+        let y = self.y_screen(canvas, s, self.playhead as f64);
+        painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, Color32::from_rgb(235, 50, 50)));
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(canvas.left(), y - 6.0), pos2(canvas.left() + 9.0, y), pos2(canvas.left(), y + 6.0)],
+            Color32::from_rgb(235, 50, 50),
+            Stroke::NONE,
+        ));
+    }
+
+    fn paint_ruler(&self, ui: &egui::Ui, ruler: Rect, s: f32) {
+        let painter = ui.painter_at(ruler);
+        painter.rect_filled(ruler, 0.0, if ui.visuals().dark_mode { Color32::from_gray(32) } else { Color32::from_gray(236) });
+        let text = ui.visuals().weak_text_color();
+        let mut step = 1u64;
+        for m in [1u64, 2, 5].iter().cycle().scan(1u64, |base, &m| {
+            let v = *base * m;
+            if m == 5 {
+                *base *= 10;
+            }
+            Some(v)
+        }) {
+            if m as f32 * s >= 56.0 {
+                step = m;
+                break;
+            }
+            if m > 100_000_000 {
+                step = m;
+                break;
+            }
+        }
+        let first = (self.scroll_y.max(0.0) / step as f64).floor() as u64 * step;
+        let mut r = first;
+        let end = (self.scroll_y + self.canvas_rows).min(self.height() as f64) as u64;
+        while r <= end {
+            let y = ruler.top() + ((r as f64 - self.scroll_y) * s as f64) as f32;
+            painter.line_segment([pos2(ruler.right() - 8.0, y), pos2(ruler.right(), y)], Stroke::new(1.0, text));
+            painter.text(pos2(ruler.right() - 10.0, y), Align2::RIGHT_CENTER, fmt_int(r), FontId::monospace(11.0), text);
+            r += step;
+        }
+        // Minor ticks.
+        let minor = (step / 5).max(1);
+        if minor < step && minor as f32 * s >= 6.0 {
+            let mut r = (self.scroll_y.max(0.0) / minor as f64).floor() as u64 * minor;
+            while r <= end {
+                let y = ruler.top() + ((r as f64 - self.scroll_y) * s as f64) as f32;
+                painter.line_segment([pos2(ruler.right() - 4.0, y), pos2(ruler.right(), y)], Stroke::new(1.0, text));
+                r += minor;
+            }
+        }
+    }
+
+    fn show_minimap(&mut self, ui: &mut egui::Ui, tiles: &mut TileCache, rect: Rect, canvas: Rect) {
+        let h = self.height().max(1) as f64;
+        let w = self.shown_width().max(1) as f64;
+        let ppp = ui.ctx().pixels_per_point();
+        let sy = (rect.height() as f64 / h) as f32;
+        let sx = (rect.width() as f64 / w) as f32;
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        let xf = ViewXf {
+            origin: rect.min,
+            sx,
+            sy,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            rows: h,
+            cols: w,
+            level: level_for(sy * ppp),
+        };
+        paint_document(&painter, ui.ctx(), tiles, &self.doc, self.shown_x(), &xf);
+        let y0 = rect.top() + (self.scroll_y.max(0.0) * sy as f64) as f32;
+        let y1 = rect.top() + ((self.scroll_y + self.canvas_rows).min(h) * sy as f64) as f32;
+        let vr = Rect::from_x_y_ranges(rect.x_range(), y0..=y1.max(y0 + 2.0));
+        painter.rect_filled(vr, 0.0, Color32::from_rgba_unmultiplied(60, 130, 255, 40));
+        painter.rect_stroke(vr, 0.0, Stroke::new(1.0, Color32::from_rgb(60, 130, 255)), egui::StrokeKind::Inside);
+        let py = rect.top() + (self.playhead as f64 * sy as f64) as f32;
+        painter.line_segment([pos2(rect.left(), py), pos2(rect.right(), py)], Stroke::new(1.0, Color32::from_rgb(235, 50, 50)));
+        let resp = ui.interact(rect, ui.scope_id().with("minimap"), Sense::click_and_drag());
+        if resp.clicked() || resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let row = ((p.y - rect.top()) / sy) as f64;
+                self.scroll_y = row - self.canvas_rows / 2.0;
+                self.clamp_scroll();
+            }
+        }
+        let _ = canvas;
+    }
+
+    pub fn status_text(&self) -> String {
+        let mut parts = vec![format!("결과 {} × {} px", fmt_int(self.width() as u64), fmt_int(self.height() as u64))];
+        if let Some(r) = self.hover_row {
+            let src = match self.doc.edl.source_row_at(r) {
+                Some((s, row)) if self.doc.stores.len() > 1 => format!("원본 #{} {}행", s + 1, fmt_int(row as u64)),
+                Some((_, row)) => format!("원본 {}행", fmt_int(row as u64)),
+                None => "공백".into(),
+            };
+            parts.push(format!("커서 {}행 → {src}", fmt_int(r as u64)));
+        }
+        parts.push(format!("재생헤드 {}", fmt_int(self.playhead as u64)));
+        if let Some((a, b)) = self.selection() {
+            parts.push(format!("선택 {}–{} ({} px)", fmt_int(a as u64), fmt_int(b as u64), fmt_int((b - a) as u64)));
+        }
+        if let Some((x0, x1)) = self.doc.edl.crop_x {
+            let full = self.full_width();
+            parts.push(format!("양옆 자름: 왼쪽 {} · 오른쪽 {} px", fmt_int(x0 as u64), fmt_int(full.saturating_sub(x1) as u64)));
+        }
+        parts.push(format!("배율 {}", fmt_zoom(self.zoom)));
+        parts.join("   ·   ")
+    }
+}
+
+/// Picks the tile level whose resolution is just above what the screen shows.
+fn level_for(zoom_px: f32) -> u8 {
+    if zoom_px >= 1.0 {
+        0
+    } else {
+        ((1.0 / zoom_px).log2().floor() as i32).clamp(0, MAX_LEVEL as i32) as u8
+    }
+}
+
+/// Maps image coordinates to screen points.
+struct ViewXf {
+    origin: Pos2,
+    sx: f32,
+    sy: f32,
+    scroll_x: f64,
+    scroll_y: f64,
+    rows: f64,
+    cols: f64,
+    level: u8,
+}
+
+impl ViewXf {
+    fn y(&self, row: f64) -> f32 {
+        self.origin.y + ((row - self.scroll_y) * self.sy as f64) as f32
+    }
+    fn x(&self, col: f64) -> f32 {
+        self.origin.x + ((col - self.scroll_x) * self.sx as f64) as f32
+    }
+}
+
+/// Draws the document. `x_range` = source columns to draw (they start at image column 0).
+fn paint_document(painter: &egui::Painter, ctx: &egui::Context, tiles: &mut TileCache, doc: &Document, x_range: (u32, u32), xf: &ViewXf) {
+    tiles.begin_frame(ctx);
+    let width = (x_range.1 - x_range.0) as f64;
+    let top = xf.scroll_y;
+    let bot = xf.scroll_y + xf.rows;
+    let c_lo = xf.scroll_x.max(0.0);
+    let c_hi = (xf.scroll_x + xf.cols).min(width);
+    if c_hi <= c_lo {
+        return;
+    }
+    let crop_x0 = x_range.0 as f64;
+    let mut o = 0f64;
+    for seg in &doc.edl.segments {
+        let len = seg.len() as f64;
+        let (a, b) = (o.max(top), (o + len).min(bot));
+        if a < b {
+            match *seg {
+                Segment::Blank { color, .. } => {
+                    let r = Rect::from_x_y_ranges(xf.x(0.0)..=xf.x(width), xf.y(a)..=xf.y(b));
+                    painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]));
+                }
+                Segment::Source { src, start, len: slen } => {
+                    let store_w = doc.stores[src as usize].width() as f64;
+                    // Visible source rows of this segment.
+                    let s_lo = (start as f64 + (a - o)).floor().max(start as f64) as u32;
+                    let s_hi = ((start as f64 + (b - o)).ceil() as u32).min(start + slen);
+                    let lvl = xf.level;
+                    let rspan = TILE_ROWS << lvl;
+                    let cspan = TILE_COLS << lvl;
+                    let sc_lo = (c_lo + crop_x0) as u32;
+                    let sc_hi = ((c_hi + crop_x0).ceil() as u32).min(store_w as u32);
+                    for tr in s_lo / rspan..=(s_hi.saturating_sub(1)) / rspan {
+                        for tc in sc_lo / cspan..=(sc_hi.saturating_sub(1)) / cspan {
+                            let key = TileKey { src, level: lvl, row: tr, col: tc };
+                            let (kr0, kr1) = key.src_rows();
+                            let (kc0, kc1) = key.src_cols();
+                            let r0 = kr0.max(start);
+                            let r1 = kr1.min(start + slen).min(s_hi.max(r0));
+                            let r0 = r0.max(s_lo.min(r1));
+                            let c0 = kc0.max(sc_lo);
+                            let c1 = kc1.min(sc_hi);
+                            if r0 >= r1 || c0 >= c1 {
+                                continue;
+                            }
+                            let screen = Rect::from_min_max(
+                                pos2(xf.x(c0 as f64 - crop_x0), xf.y(o + (r0 - start) as f64)),
+                                pos2(xf.x(c1 as f64 - crop_x0), xf.y(o + (r1 - start) as f64)),
+                            );
+                            draw_tile_part(painter, ctx, tiles, key, (r0, r1), (c0, c1), screen);
+                        }
+                    }
+                }
+            }
+        }
+        o += len;
+        if o >= bot {
+            break;
+        }
+    }
+}
+
+fn draw_tile_part(painter: &egui::Painter, ctx: &egui::Context, tiles: &mut TileCache, key: TileKey, rows: (u32, u32), cols: (u32, u32), screen: Rect) {
+    let uv_for = |k: TileKey, size: [u32; 2]| {
+        let f = k.factor() as f32;
+        let (kr0, _) = k.src_rows();
+        let (kc0, _) = k.src_cols();
+        let v0 = (rows.0 - kr0) as f32 / f / size[1] as f32;
+        let v1 = (rows.1 - kr0) as f32 / f / size[1] as f32;
+        let u0 = (cols.0 - kc0) as f32 / f / size[0] as f32;
+        let u1 = (cols.1 - kc0) as f32 / f / size[0] as f32;
+        Rect::from_min_max(pos2(u0, v0), pos2(u1.min(1.0), v1.min(1.0)))
+    };
+    if let Some(t) = tiles.get(ctx, key) {
+        painter.image(t.tex.id(), screen, uv_for(key, t.size), Color32::WHITE);
+        return;
+    }
+    // Not ready yet: show a coarser level if we have one.
+    for lvl in key.level + 1..=(key.level + 6).min(MAX_LEVEL) {
+        let ck = TileKey { src: key.src, level: lvl, row: rows.0 / (TILE_ROWS << lvl), col: cols.0 / (TILE_COLS << lvl) };
+        if let Some(t) = tiles.peek(ck) {
+            painter.image(t.tex.id(), screen, uv_for(ck, t.size), Color32::WHITE);
+            return;
+        }
+    }
+    painter.rect_filled(screen, 0.0, Color32::from_gray(90));
+}
+
+fn checker_bg(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(205) }
+}
+
+fn dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, c: Color32) {
+    let mut x = x0;
+    while x < x1 {
+        painter.line_segment([pos2(x, y), pos2((x + 8.0).min(x1), y)], Stroke::new(1.5, c));
+        x += 14.0;
+    }
+}
+
+pub fn fmt_int(v: u64) -> String {
+    let s = v.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn fmt_zoom(z: f32) -> String {
+    let p = z * 100.0;
+    if p >= 10.0 { format!("{:.0}%", p) } else { format!("{:.1}%", p) }
+}
+
+pub fn mark_label(m: &EditMark) -> String {
+    match *m {
+        EditMark::Cut { at, len, .. } => format!("✂ 잘라냄  {}행  ({} px)", fmt_int(at as u64), fmt_int(len as u64)),
+        EditMark::Blank { at, height, .. } => format!("▭ 공백  {}행  ({} px)", fmt_int(at as u64), fmt_int(height as u64)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_steps_change_zoom() {
+        let img = image::RgbaImage::from_pixel(100, 5000, image::Rgba([1, 2, 3, 255]));
+        let store = std::sync::Arc::new(crate::store::RowStore::from_rgba(&img).unwrap());
+        let doc = Document::new(vec![store], vec![crate::project::Source { name: "t".into(), notes: vec![] }]);
+        let mut ed = Editor::new(doc);
+        ed.zoom = 1.0;
+        ed.zoom_step(true);
+        assert!(ed.zoom > 1.3, "{}", ed.zoom);
+        ed.zoom_step(false);
+        ed.zoom_step(false);
+        assert!(ed.zoom < 0.8, "{}", ed.zoom);
+        ed.set_zoom(1000.0, None);
+        assert_eq!(ed.zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn side_crop_steps_undo_and_auto_margins() {
+        // 100 px wide: 12 white columns, content, 20 white columns; a full-width black footer.
+        let img = image::RgbaImage::from_fn(100, 300, |x, y| {
+            if y >= 295 { image::Rgba([0, 0, 0, 255]) } else if x < 12 || x >= 80 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([(x * 3) as u8, y as u8, 9, 255]) }
+        });
+        let store = std::sync::Arc::new(crate::store::RowStore::from_rgba(&img).unwrap());
+        let doc = Document::new(vec![store], vec![crate::project::Source { name: "t".into(), notes: vec![] }]);
+        let mut ed = Editor::new(doc);
+
+        // One drag of several moves is one undo step.
+        ed.set_crop_gesture(5, 100);
+        ed.set_crop_gesture(9, 100);
+        ed.end_crop_gesture();
+        assert_eq!(ed.crop_bounds(), (9, 100));
+        assert_eq!(ed.width(), 91);
+        ed.undo();
+        assert_eq!(ed.crop_bounds(), (0, 100));
+        assert!(!ed.can_undo());
+        // A gesture that ends where it began leaves no undo step.
+        ed.set_crop_gesture(0, 100);
+        ed.end_crop_gesture();
+        assert!(!ed.can_undo());
+
+        // Arrow keys move the focused edge.
+        ed.set_crop_focus(CropEdge::Right);
+        ed.nudge_crop(-10);
+        assert_eq!(ed.crop_bounds(), (0, 90));
+        ed.set_crop_focus(CropEdge::Left);
+        ed.nudge_crop(-5);
+        assert_eq!(ed.crop_bounds(), (0, 90));
+
+        assert_eq!(ed.auto_crop_margins(), Some((12, 80)));
+        assert_eq!(ed.width(), 68);
+        ed.set_crop(0, 100);
+        assert_eq!(ed.doc.edl.crop_x, None);
+    }
+
+    #[test]
+    fn formats() {
+        assert_eq!(fmt_int(1234567), "1,234,567");
+        assert_eq!(fmt_int(12), "12");
+        assert_eq!(level_for(1.0), 0);
+        assert_eq!(level_for(0.5), 1);
+        assert_eq!(level_for(0.3), 1);
+        assert_eq!(level_for(0.01), 6);
+    }
+}
