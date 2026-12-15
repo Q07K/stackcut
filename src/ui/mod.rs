@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use egui::{Color32, Margin, RichText};
 
 use crate::capture::{self, CaptureOptions};
-use crate::export::{self, Compression, ExportOptions, ExportReport, Format};
+use crate::export::{self, ExportOptions, ExportReport, Format};
 use crate::project::{self, Document, Source};
 use crate::store::RowSource;
 use editor::{Action, CropEdge, Editor, fmt_int};
@@ -126,10 +126,6 @@ struct Job {
     restore_window: bool,
 }
 
-struct ExportDialog {
-    best: bool,
-}
-
 struct Settings {
     out_dir: PathBuf,
     start_delay_ms: u32,
@@ -168,7 +164,6 @@ pub struct App {
     home_tab: HomeTab,
     tiles: TileCache,
     job: Option<Job>,
-    export_dlg: Option<ExportDialog>,
     settings: Settings,
     toast: Option<Toast>,
     confirm_discard: Option<Box<dyn FnOnce(&mut App) + Send>>,
@@ -197,7 +192,6 @@ impl App {
             home_tab: HomeTab::Capture,
             tiles: TileCache::default(),
             job: None,
-            export_dlg: None,
             settings: Settings { out_dir: pictures.join("스크롤 캡처"), start_delay_ms: 600, scroll_to_top: true },
             toast: None,
             confirm_discard: None,
@@ -333,7 +327,8 @@ impl App {
     }
 
     /// Exports one lossless PNG.
-    fn run_export(&mut self, dlg: &ExportDialog) {
+    /// Asks where to save, then writes the PNG.
+    fn run_export(&mut self) {
         let Mode::Editor(ed) = &self.mode else { return };
         let stem = ed
             .doc
@@ -349,7 +344,7 @@ impl App {
         };
         let stores = ed.doc.stores.clone();
         let edl = ed.doc.edl.clone();
-        let opts = ExportOptions { compression: if dlg.best { Compression::Best } else { Compression::Fast }, ..Default::default() };
+        let opts = ExportOptions::default();
         self.start_job("내보내는 중", false, move |st, cancel| {
             let view = crate::edl::EditedView::new(&stores, &edl);
             let progress = |p: f32| *st.lock().unwrap() = (p, format!("{:.0}%", p * 100.0));
@@ -612,8 +607,8 @@ impl App {
         if out.save {
             self.save_project();
         }
-        if out.export && self.export_dlg.is_none() {
-            self.export_dlg = Some(ExportDialog { best: false });
+        if out.export && self.job.is_none() {
+            self.run_export();
         }
     }
 
@@ -653,52 +648,6 @@ impl App {
                     }
                 });
             });
-        }
-        if let Some(dlg) = &mut self.export_dlg {
-            let mut go = false;
-            let mut close = false;
-            let (w, h) = match &self.mode {
-                Mode::Editor(ed) => (ed.width(), ed.height()),
-                _ => (0, 0),
-            };
-            let resp = egui::Modal::new(egui::Id::unique("export")).frame(widgets::dialog_frame()).show(ctx, |ui| {
-                ui.set_width(392.0);
-                ui.label(RichText::new("내보내기").font(widgets::semibold(16.0)).color(INK));
-                ui.add_space(8.0);
-                egui::Frame::new().fill(BG).corner_radius(8).inner_margin(Margin::same(12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 8, BLUE_BG);
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "PNG", widgets::semibold(11.0), BLUE);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("PNG 한 장 · 무손실").font(widgets::semibold(13.0)).color(INK));
-                            ui.label(RichText::new(format!("{} × {} px", fmt_int(w as u64), fmt_int(h as u64))).color(WEAK));
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut dlg.best, RichText::new("더 작게 압축").color(widgets::BODY));
-                    ui.label(RichText::new("· 느림, 화질은 같음").color(WEAK));
-                });
-                if h > export::png::LIBPNG_DEFAULT_MAX_ROWS {
-                    ui.label(RichText::new("높이가 100만 px를 넘으면 일부 뷰어가 이 PNG를 열지 못합니다. 아래쪽을 잘라 두 번에 나눠 내보내는 방법도 있습니다.").color(WARN_INK));
-                } else if w as u64 * h as u64 > 500_000_000 {
-                    ui.label(RichText::new("5억 픽셀이 넘어서 Windows 사진 앱이나 브라우저가 못 열 수 있습니다.").color(WARN_INK));
-                }
-                ui.add_space(16.0);
-                widgets::right_buttons(ui, |ui| {
-                    go = widgets::button(ui, Kind::Primary, "저장 위치 선택…", 32.0, true).clicked();
-                    close = widgets::button(ui, Kind::Secondary, "닫기", 32.0, true).clicked();
-                });
-            });
-            if go {
-                let d = self.export_dlg.take().unwrap();
-                self.run_export(&d);
-            } else if close || resp.should_close() {
-                self.export_dlg = None;
-            }
         }
         if self.confirm_discard.is_some() {
             let mut choice = None;
