@@ -251,6 +251,32 @@ mod tests {
     }
 
     #[test]
+    fn page_that_repeats_is_not_taken_for_a_bar() {
+        // The first 40 rows of every 200 repeat, and the frames are 200 rows apart: the top
+        // rows of every frame look the same as in the frame before, exactly or nearly (a few
+        // pixels differ each time), as a bar would. But they move with the page, so they are
+        // no bar, and nothing is left out.
+        for nearly in [false, true] {
+            let p = RgbaImage::from_fn(200, 1000, |x, y| {
+                let k = y / 200;
+                if y % 200 < 40 {
+                    let v = ((x * 7 + (y % 200) * 3) % 251) as u8;
+                    let changed = nearly && (x + k * 13) % 25 == 0;
+                    if changed { Rgba([255 - v, v, 0, 255]) } else { Rgba([v, v / 2, 255 - v, 255]) }
+                } else {
+                    Rgba([(x * 7 + y) as u8, (y * 3) as u8, (x ^ y) as u8, 255])
+                }
+            });
+            let at = [0, 200, 400, 600];
+            let (s, j) = join(&frames_of(&p, 300, &at, 0, 0), &at).unwrap();
+            assert_eq!((j.top_band, j.bottom_band), (0, 0), "nearly={nearly}");
+            for y in [0, 150, 201, 230, 399, 405, 450, 899] {
+                assert_eq!(s.row(y), &p.as_raw()[y as usize * 800..][..j.width as usize * 4], "nearly={nearly} row {y}");
+            }
+        }
+    }
+
+    #[test]
     fn far_apart_frames_fill_the_gap_with_the_row_above() {
         let p = RgbaImage::from_pixel(50, 1000, Rgba([5, 5, 5, 255]));
         let at = [0, 250];
