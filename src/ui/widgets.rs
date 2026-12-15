@@ -200,30 +200,6 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A small grey section title in a side panel.
-pub fn section_title(ui: &mut Ui, text: &str) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(text).font(semibold(12.0)).color(WEAK));
-    });
-    ui.add_space(4.0);
-}
-
-/// A full-width row in a side panel; clickable when `click` is true.
-pub fn list_row(ui: &mut Ui, click: bool, add: impl FnOnce(&mut Ui)) -> Response {
-    let w = ui.available_width();
-    let inner = egui::Frame::new().inner_margin(Margin::same(8)).corner_radius(6).show(ui, |ui| {
-        ui.set_width(w - 16.0);
-        ui.horizontal(add);
-    });
-    let resp = ui.interact(inner.response.rect, inner.response.id.with("row"), if click { Sense::click() } else { Sense::hover() });
-    if click && resp.hovered() {
-        ui.painter().rect_filled(inner.response.rect, 6, Color32::from_black_alpha(8));
-    }
-    if click { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
-}
-
 /// A coloured 8 × 8 dot that marks a kind of edit.
 pub fn dot(ui: &mut Ui, color: Color32, round: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());

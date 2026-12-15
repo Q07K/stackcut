@@ -15,7 +15,6 @@ use egui::{Color32, Margin, RichText};
 use crate::capture::{self, CaptureOptions};
 use crate::export::{self, ExportOptions, ExportReport, Format};
 use crate::project::{self, Document, Source};
-use crate::store::RowSource;
 use editor::{Action, CropEdge, Editor, fmt_int};
 use tiles::TileCache;
 use widgets::{BG, BLUE, BLUE_BG, BLUE_INK, BORDER, DIVIDER, INK, Kind, RED, TEXT, WARN_INK, WEAK, YELLOW, YELLOW_BG, YELLOW_INK};
@@ -161,6 +160,8 @@ impl Toast {
 
 pub struct App {
     mode: Mode,
+    /// Width the editor toolbar's one row needs (the window is kept at least this wide).
+    bar_w: f32,
     home_tab: HomeTab,
     tiles: TileCache,
     job: Option<Job>,
@@ -195,6 +196,7 @@ impl App {
             settings: Settings { out_dir: pictures.join("스크롤 캡처"), start_delay_ms: 600, scroll_to_top: true },
             toast: None,
             confirm_discard: None,
+            bar_w: 0.0,
             pending_capture: false,
             show_keys: false,
             drop_focus_until: 0,
@@ -560,25 +562,33 @@ impl App {
         }
 
         let bar = egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 12)).stroke(egui::Stroke::new(1.0, BORDER));
-        egui::Panel::top("toolbar").frame(bar).show(ui, |ui| top_bar(ui, ed, &mut out));
+        let need = self.bar_w;
+        let need = egui::Panel::top("toolbar").frame(bar).show(ui, |ui| top_bar(ui, ed, &mut out, need)).inner;
+        // The window may not get narrower than the toolbar's one row (plus the bar's margins).
+        if (need - self.bar_w).abs() >= 1.0 {
+            self.bar_w = need;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2((need + 24.0).ceil().max(720.0), 480.0)));
+        }
 
-        egui::Panel::bottom("status").frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 6)).stroke(egui::Stroke::new(1.0, BORDER))).show(ui, |ui| {
+        // Bottom bar: the image's numbers on the left, the shortcut list at the right end.
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 4)).stroke(egui::Stroke::new(1.0, BORDER))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 for p in ed.footer_parts() {
                     ui.label(RichText::new(p).size(12.0).color(TEXT));
                 }
-            });
-        });
-
-        let side = egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 16)).stroke(egui::Stroke::new(1.0, BORDER));
-        egui::Panel::right("side").frame(side).resizable(false).exact_size(280.0).show(ui, |ui| {
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                if widgets::button(ui, Kind::Tool, "⌨  단축키 보기", 32.0, true).clicked() {
-                    self.show_keys = !self.show_keys;
+                // The state of the current edit.
+                if ed.crop_mode {
+                    let (x0, x1) = ed.crop_bounds();
+                    ui.label(RichText::new(format!("→ 남는 폭 {} px", fmt_int((x1 - x0) as u64))).size(12.0).color(WEAK))
+                        .on_hover_text(format!("원래 {} px", fmt_int(ed.full_width() as u64)));
+                } else if let Some((a, b)) = ed.selection() {
+                    selection_chip(ui, ed, b - a);
                 }
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| side_panel(ui, ed));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(ui, Kind::Tool, "⌨  단축키 보기", 24.0, true).clicked() {
+                        self.show_keys = !self.show_keys;
+                    }
                 });
             });
         });
@@ -736,21 +746,28 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+S", "내보내기"),
 ];
 
-/// The editor's top bar. Wraps the right-hand group onto a second row when the window is narrow.
-fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
-    const RIGHT_W: f32 = 480.0;
-    let mut wrap = false;
-    ui.horizontal(|ui| {
-        bar_left(ui, ed, out);
-        wrap = ui.available_width() < RIGHT_W + 140.0;
-        if !wrap {
-            bar_right(ui, ed, out);
-        }
-    });
-    if wrap {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| bar_right(ui, ed, out));
-    }
+/// The editor's top bar, always one row. `need` is the width the row took last frame: the row is
+/// laid out at least that wide, and scrolls sideways if the window is narrower (the window's
+/// minimum width keeps that from happening unless the screen itself is too narrow). Returns the
+/// width the row needs.
+fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut, need: f32) -> f32 {
+    /// Least gap between the two groups.
+    const MIDDLE: f32 = 16.0;
+    let w = ui.available_width().max(need);
+    egui::ScrollArea::horizontal()
+        .id_salt("toolbar")
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(w, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_width(w);
+                let x0 = ui.cursor().left();
+                bar_left(ui, ed, out);
+                let left = ui.cursor().left() - x0;
+                let right = bar_right(ui, ed, out);
+                left + MIDDLE + right
+            })
+            .inner
+        })
+        .inner
 }
 
 fn doc_name(ed: &Editor) -> String {
@@ -964,7 +981,8 @@ fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
 }
 
 /// Right-hand side of the bar: what the edit is about now, zoom, then the file actions.
-fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
+/// The right-hand group, laid out from the right edge. Returns the width its buttons take.
+fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) -> f32 {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ed.crop_mode {
             if widgets::button(ui, Kind::Primary, "완료", 32.0, true).on_hover_text("완료 (Enter)").clicked() {
@@ -1005,29 +1023,20 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
                 ed.zoom_step(true);
             }
         });
-        // Whatever is left in the middle shows the state of the current edit.
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add_space(4.0);
-            if ed.crop_mode {
-                let (x0, x1) = ed.crop_bounds();
-                ui.add(egui::Label::new(RichText::new(format!("→ 남는 폭 {} px", fmt_int((x1 - x0) as u64))).color(WEAK)).truncate())
-                    .on_hover_text(format!("원래 {} px", fmt_int(ed.full_width() as u64)));
-            } else if let Some((a, b)) = ed.selection() {
-                selection_chip(ui, ed, b - a);
-            }
-        });
-    });
+        ui.min_rect().width()
+    })
+    .inner
 }
 
 /// "154 px 선택 ×": the selection, with a button that clears it.
 fn selection_chip(ui: &mut egui::Ui, ed: &mut Editor, rows: u32) {
     let mut clear = false;
-    egui::Frame::new().fill(BLUE_BG).corner_radius(6).inner_margin(Margin { left: 12, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::new().fill(BLUE_BG).corner_radius(6).inner_margin(Margin { left: 10, right: 2, top: 2, bottom: 2 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             widgets::dot(ui, BLUE, false);
-            ui.label(RichText::new(format!("{} px 선택", fmt_int(rows as u64))).font(widgets::semibold(13.0)).color(BLUE_INK));
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+            ui.label(RichText::new(format!("{} px 선택", fmt_int(rows as u64))).font(widgets::semibold(12.0)).color(BLUE_INK));
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(rect, 4, Color32::from_rgb(0xd6, 0xe8, 0xf7));
             }
@@ -1038,31 +1047,6 @@ fn selection_chip(ui: &mut egui::Ui, ed: &mut Editor, rows: u32) {
     if clear {
         ed.in_pt = None;
         ed.out_pt = None;
-    }
-}
-
-/// Where the image came from.
-fn side_panel(ui: &mut egui::Ui, ed: &Editor) {
-    ui.spacing_mut().item_spacing.y = 4.0;
-    widgets::section_title(ui, "원본");
-    for (i, s) in ed.doc.sources.iter().enumerate() {
-        let st = &ed.doc.stores[i];
-        widgets::list_row(ui, false, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(egui::Label::new(RichText::new(&s.name).color(INK)).truncate());
-                let info = format!("{} × {} px", fmt_int(st.width() as u64), fmt_int(st.height() as u64));
-                ui.label(RichText::new(info).color(WEAK));
-                for n in &s.notes {
-                    ui.add(egui::Label::new(RichText::new(n).color(WARN_INK)).wrap());
-                }
-            });
-        });
-    }
-    if let Some(f) = &ed.doc.folder {
-        widgets::list_row(ui, false, |ui| {
-            ui.add(egui::Label::new(RichText::new(f.display().to_string()).size(12.0).color(WEAK)).wrap());
-        });
     }
 }
 

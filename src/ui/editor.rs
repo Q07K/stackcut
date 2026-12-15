@@ -12,7 +12,6 @@ use crate::store::RowSource;
 
 pub const MIN_ZOOM: f32 = 0.002;
 pub const MAX_ZOOM: f32 = 64.0;
-const RULER_W: f32 = 64.0;
 const MINIMAP_W: f32 = 72.0;
 /// Gap between the page and the canvas edge when the width is fitted.
 const PAGE_INSET: f32 = 24.0;
@@ -22,7 +21,6 @@ pub const RED: Color32 = Color32::from_rgb(0xe5, 0x38, 0x3b);
 const MAGENTA: Color32 = Color32::from_rgb(0xc0, 0x26, 0xb0);
 const YELLOW: Color32 = Color32::from_rgb(0xff, 0xc4, 0x00);
 const CANVAS_BG: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xeb);
-const WEAK: Color32 = Color32::from_rgb(0x6e, 0x73, 0x7b);
 
 pub enum Action {
     None,
@@ -499,13 +497,12 @@ impl Editor {
         action
     }
 
-    /// Draws the ruler, the canvas and the minimap into `rect`, and handles the mouse.
+    /// Draws the canvas and the minimap into `rect`, and handles the mouse.
     pub fn show_canvas(&mut self, ui: &mut egui::Ui, tiles: &mut TileCache) {
         let full = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
-        let ruler = Rect::from_min_max(full.min, pos2(full.left() + RULER_W, full.bottom()));
         let minimap = Rect::from_min_max(pos2(full.right() - MINIMAP_W, full.top()), full.max);
-        let canvas = Rect::from_min_max(pos2(ruler.right(), full.top()), pos2(minimap.left() - 4.0, full.bottom()));
+        let canvas = Rect::from_min_max(full.min, pos2(minimap.left() - 4.0, full.bottom()));
         ui.allocate_rect(full, Sense::hover());
         ui.painter().rect_filled(full, 0.0, ui.visuals().panel_fill);
         tiles.set_sources(&self.doc.stores);
@@ -629,7 +626,6 @@ impl Editor {
         if self.crop_mode {
             self.paint_crop(&painter, canvas, s);
         }
-        self.paint_ruler(ui, ruler, s);
         self.show_minimap(ui, tiles, minimap, canvas);
     }
 
@@ -776,49 +772,6 @@ impl Editor {
             RED,
             Stroke::NONE,
         ));
-    }
-
-    fn paint_ruler(&self, ui: &egui::Ui, ruler: Rect, s: f32) {
-        let painter = ui.painter_at(ruler);
-        painter.rect_filled(ruler, 0.0, Color32::WHITE);
-        painter.line_segment([ruler.right_top(), ruler.right_bottom()], Stroke::new(1.0, CANVAS_BG));
-        let text = WEAK;
-        let mut step = 1u64;
-        for m in [1u64, 2, 5].iter().cycle().scan(1u64, |base, &m| {
-            let v = *base * m;
-            if m == 5 {
-                *base *= 10;
-            }
-            Some(v)
-        }) {
-            if m as f32 * s >= 56.0 {
-                step = m;
-                break;
-            }
-            if m > 100_000_000 {
-                step = m;
-                break;
-            }
-        }
-        let first = (self.scroll_y.max(0.0) / step as f64).floor() as u64 * step;
-        let mut r = first;
-        let end = (self.scroll_y + self.canvas_rows).min(self.height() as f64) as u64;
-        while r <= end {
-            let y = ruler.top() + ((r as f64 - self.scroll_y) * s as f64) as f32;
-            painter.line_segment([pos2(ruler.right() - 8.0, y), pos2(ruler.right(), y)], Stroke::new(1.0, text));
-            painter.text(pos2(ruler.right() - 12.0, y), Align2::RIGHT_CENTER, fmt_int(r), FontId::monospace(11.0), text);
-            r += step;
-        }
-        // Minor ticks.
-        let minor = (step / 5).max(1);
-        if minor < step && minor as f32 * s >= 6.0 {
-            let mut r = (self.scroll_y.max(0.0) / minor as f64).floor() as u64 * minor;
-            while r <= end {
-                let y = ruler.top() + ((r as f64 - self.scroll_y) * s as f64) as f32;
-                painter.line_segment([pos2(ruler.right() - 4.0, y), pos2(ruler.right(), y)], Stroke::new(1.0, text));
-                r += minor;
-            }
-        }
     }
 
     fn show_minimap(&mut self, ui: &mut egui::Ui, tiles: &mut TileCache, rect: Rect, canvas: Rect) {
