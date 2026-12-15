@@ -3,21 +3,23 @@
 
 mod editor;
 mod tiles;
+mod widgets;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
-use egui::{Color32, RichText};
+use egui::{Color32, Margin, RichText};
 
 use crate::capture::{self, CaptureOptions};
 use crate::export::{self, Compression, ExportOptions, ExportReport, Format};
 use crate::project::{self, Document, Source, StitchSummary};
 use crate::stitch::{self, StitchParams};
 use crate::store::RowSource;
-use editor::{Action, CropEdge, Editor, fmt_int, mark_label};
+use editor::{Action, CropEdge, Editor, fmt_int};
 use tiles::TileCache;
+use widgets::{BG, BLUE, BLUE_BG, BLUE_INK, BORDER, DIVIDER, INK, Kind, ORANGE, RED, TEXT, WARN_INK, WEAK, YELLOW, YELLOW_BG, YELLOW_INK};
 
 pub const APP_TITLE: &str = "스크롤 캡처";
 
@@ -35,6 +37,7 @@ pub fn run(initial: Vec<PathBuf>) -> eframe::Result {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
+            install_style(&cc.egui_ctx);
             let mut app = App::new();
             if !initial.is_empty() {
                 app.open_paths(initial);
@@ -44,11 +47,21 @@ pub fn run(initial: Vec<PathBuf>) -> eframe::Result {
     )
 }
 
-/// egui's built-in fonts have no Hangul: use the system's Malgun Gothic (not bundled).
+/// UI text uses Pretendard (bundled, SIL OFL 1.1, see assets/fonts). Numbers in the ruler keep
+/// egui's monospace face, with Pretendard behind it for Hangul.
 fn install_fonts(ctx: &egui::Context) {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let mut fonts = egui::FontDefinitions::default();
-    // Malgun Gothic for Hangul, Segoe UI Symbol for ✂ ↶ ↷ ⚠ ▭ (system fonts, not bundled).
+    let bundled: [(&str, &'static [u8]); 2] = [
+        ("pretendard", include_bytes!("../../assets/fonts/Pretendard-Regular.ttf")),
+        (widgets::SEMIBOLD, include_bytes!("../../assets/fonts/Pretendard-SemiBold.ttf")),
+    ];
+    for (name, bytes) in bundled {
+        fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+    }
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "pretendard".into());
+    fonts.families.entry(egui::FontFamily::Monospace).or_default().push("pretendard".into());
+    // Fallbacks from the system (not bundled): Malgun Gothic, and Segoe UI Symbol for ↶ ↷.
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     for (name, file) in [("malgun", "malgun.ttf"), ("segoe-symbol", "seguisym.ttf")] {
         if let Ok(bytes) = std::fs::read(Path::new(&windir).join("Fonts").join(file)) {
             fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
@@ -57,7 +70,33 @@ fn install_fonts(ctx: &egui::Context) {
             }
         }
     }
+    // SemiBold first, then the regular proportional chain for anything it lacks.
+    let mut heading = vec![widgets::SEMIBOLD.to_string()];
+    heading.extend(fonts.families[&egui::FontFamily::Proportional].iter().cloned());
+    fonts.families.insert(egui::FontFamily::Name(widgets::SEMIBOLD.into()), heading);
     ctx.set_fonts(fonts);
+}
+
+/// Light theme only. Spacing on a 4 px grid (2 px and 6 px allowed as half steps).
+fn install_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Light);
+    ctx.set_visuals_of(egui::Theme::Light, widgets::visuals());
+    ctx.all_styles_mut(|style| {
+        let s = &mut style.spacing;
+        s.item_spacing = egui::vec2(8.0, 4.0);
+        s.button_padding = egui::vec2(8.0, 4.0);
+        s.window_margin = Margin::same(12);
+        s.menu_margin = Margin::same(4);
+        s.menu_spacing = 2.0;
+        s.indent = 16.0;
+        s.icon_spacing = 4.0;
+        s.interact_size = egui::vec2(40.0, 24.0);
+        s.scroll.bar_inner_margin = 4.0;
+        s.scroll.bar_outer_margin = 0.0;
+        style.text_styles.insert(egui::TextStyle::Body, widgets::regular(13.0));
+        style.text_styles.insert(egui::TextStyle::Button, widgets::regular(13.0));
+        style.text_styles.insert(egui::TextStyle::Heading, widgets::semibold(16.0));
+    });
 }
 
 enum Mode {
@@ -65,12 +104,19 @@ enum Mode {
     Editor(Box<Editor>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HomeTab {
+    Capture,
+    Edit,
+}
+
 enum JobResult {
     Opened(Document),
-    Captured(Document, Vec<String>),
+    Captured(Document, PathBuf, Vec<String>),
     Exported(ExportReport),
     Saved(PathBuf, bool),
-    Failed(String),
+    /// A short title and the details (often the system's own words).
+    Failed(String, String),
 }
 
 struct Job {
@@ -82,9 +128,7 @@ struct Job {
 }
 
 struct ExportDialog {
-    format: Format,
     best: bool,
-    slice_rows: u32,
 }
 
 struct Settings {
@@ -93,16 +137,57 @@ struct Settings {
     scroll_to_top: bool,
 }
 
+/// A note at the bottom of the window: a title, detail lines (warnings in orange), and 확인.
+#[derive(Clone)]
+struct Toast {
+    title: String,
+    lines: Vec<(String, bool)>,
+    error: bool,
+}
+
+impl Toast {
+    fn info(title: impl Into<String>) -> Self {
+        Self { title: title.into(), lines: Vec::new(), error: false }
+    }
+    fn error(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        let lines = if detail.is_empty() { Vec::new() } else { vec![(detail, false)] };
+        Self { title: title.into(), lines, error: true }
+    }
+    fn line(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((text.into(), false));
+        self
+    }
+    fn warn(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((text.into(), true));
+        self
+    }
+}
+
 pub struct App {
     mode: Mode,
+    home_tab: HomeTab,
     tiles: TileCache,
     job: Option<Job>,
     export_dlg: Option<ExportDialog>,
     settings: Settings,
-    message: Option<(String, bool)>,
+    toast: Option<Toast>,
     confirm_discard: Option<Box<dyn FnOnce(&mut App) + Send>>,
     pending_capture: bool,
+    show_keys: bool,
+    /// Keyboard focus is dropped until this pass (see the crop-mode Tab handling).
+    drop_focus_until: u64,
     last_title: String,
+}
+
+/// What the editor's top bar asked for this frame.
+#[derive(Default)]
+struct BarOut {
+    go_home: bool,
+    capture: bool,
+    save: bool,
+    export: bool,
+    crop_msg: Option<Toast>,
 }
 
 impl App {
@@ -110,22 +195,18 @@ impl App {
         let pictures = std::env::var("USERPROFILE").map(|p| PathBuf::from(p).join("Pictures")).unwrap_or_else(|_| PathBuf::from("."));
         Self {
             mode: Mode::Home,
+            home_tab: HomeTab::Capture,
             tiles: TileCache::default(),
             job: None,
             export_dlg: None,
             settings: Settings { out_dir: pictures.join("스크롤 캡처"), start_delay_ms: 600, scroll_to_top: true },
-            message: None,
+            toast: None,
             confirm_discard: None,
             pending_capture: false,
+            show_keys: false,
+            drop_focus_until: 0,
             last_title: String::new(),
         }
-    }
-
-    fn info(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), false));
-    }
-    fn error(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), true));
     }
 
     fn editor_dirty(&self) -> bool {
@@ -148,7 +229,7 @@ impl App {
         let (s2, c2) = (status.clone(), cancel.clone());
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&s2, &c2)))
-                .unwrap_or_else(|_| JobResult::Failed("내부 오류가 발생했습니다".into()));
+                .unwrap_or_else(|_| JobResult::Failed("내부 오류가 발생했습니다".into(), String::new()));
             let _ = tx.send(r);
         });
         self.job = Some(Job { title: title.into(), status, cancel, rx, restore_window });
@@ -159,7 +240,7 @@ impl App {
             st.lock().unwrap().1 = format!("{}개 파일", paths.len());
             match Document::open(&paths) {
                 Ok(d) => JobResult::Opened(d),
-                Err(e) => JobResult::Failed(format!("열 수 없습니다: {e:#}")),
+                Err(e) => JobResult::Failed("열 수 없습니다".into(), format!("{e:#}")),
             }
         });
     }
@@ -177,7 +258,7 @@ impl App {
     }
 
     fn pick_and_open_project(&mut self) {
-        if let Some(dir) = rfd::FileDialog::new().set_title("프로젝트 폴더 열기").set_directory(&self.settings.out_dir).pick_folder() {
+        if let Some(dir) = rfd::FileDialog::new().set_title("폴더 열기").set_directory(&self.settings.out_dir).pick_folder() {
             self.guard_discard(move |app| app.open_paths(vec![dir]));
         }
     }
@@ -187,25 +268,25 @@ impl App {
         let opts = CaptureOptions { start_delay_ms: self.settings.start_delay_ms, scroll_to_top: self.settings.scroll_to_top, ..Default::default() };
         // Get out of the way: the capture reads the screen, so our window must not cover Chrome.
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        self.start_job("Chrome 캡처", true, move |st, cancel| {
+        self.start_job("캡처 중", true, move |st, cancel| {
             std::thread::sleep(std::time::Duration::from_millis(350));
             let set = |p: f32, t: String| *st.lock().unwrap() = (p, t);
             set(0.0, "Chrome 창을 찾는 중".into());
             let target = match capture::find_browser_window() {
                 Ok(t) => t,
-                Err(e) => return JobResult::Failed(format!("{e:#}")),
+                Err(e) => return JobResult::Failed("Chrome 창을 찾지 못했습니다".into(), format!("{e:#}")),
             };
             let progress = |p: capture::Progress| match p {
                 capture::Progress::Started { title, .. } => set(0.0, format!("캡처 시작: {title}")),
-                capture::Progress::Frame { index } => set(0.0, format!("{}장 캡처함 (Esc로 중단)", index + 1)),
+                capture::Progress::Frame { index } => set(0.0, format!("{}장 캡처함 · Esc로 중단", index + 1)),
                 capture::Progress::Finished { frames, .. } => set(0.5, format!("{frames}장 캡처 완료, 이어 붙이는 중")),
             };
             let result = match capture::capture_scrolling(&target, &opts, &progress, cancel) {
                 Ok(r) => r,
-                Err(e) => return JobResult::Failed(format!("캡처 실패: {e:#}")),
+                Err(e) => return JobResult::Failed("캡처하지 못했습니다".into(), format!("{e:#}")),
             };
             if result.frames.is_empty() {
-                return JobResult::Failed("캡처된 화면이 없습니다".into());
+                return JobResult::Failed("캡처된 화면이 없습니다".into(), String::new());
             }
             let mut notes = Vec::new();
             if result.cancelled {
@@ -218,7 +299,7 @@ impl App {
             let params = StitchParams { shift_hints: result.shift_hints.clone(), ignore_right: None };
             let (store, report) = match stitch::stitch(&result.frames, &params) {
                 Ok(v) => v,
-                Err(e) => return JobResult::Failed(format!("이어 붙이기 실패: {e:#}")),
+                Err(e) => return JobResult::Failed("이어 붙이지 못했습니다".into(), format!("{e:#}")),
             };
             let weak = report.weak_seams(0.9).len();
             if weak > 0 {
@@ -227,16 +308,15 @@ impl App {
             let folder = out_dir.join(project::capture_folder_name());
             set(0.8, format!("저장 중: {}", folder.display()));
             if let Err(e) = project::save_frames(&result.frames, &result.shift_hints, &folder) {
-                return JobResult::Failed(format!("원본 프레임 저장 실패: {e:#}"));
+                return JobResult::Failed("원본 프레임을 저장하지 못했습니다".into(), format!("{e:#}"));
             }
             let source = Source { name: result.target.title.clone(), notes: Vec::new() };
             let mut doc = Document::new(vec![Arc::new(store)], vec![source]);
             doc.stitch = Some(StitchSummary::from_report(&report, result.frames.len()));
             if let Err(e) = doc.save_project(&folder) {
-                return JobResult::Failed(format!("프로젝트 저장 실패: {e:#}"));
+                return JobResult::Failed("프로젝트를 저장하지 못했습니다".into(), format!("{e:#}"));
             }
-            notes.insert(0, format!("저장 위치: {}", folder.display()));
-            JobResult::Captured(doc, notes)
+            JobResult::Captured(doc, folder, notes)
         });
     }
 
@@ -255,12 +335,13 @@ impl App {
         };
         let mut doc = ed.doc.clone();
         let first = doc.folder.as_deref() != Some(folder.as_path());
-        self.start_job("프로젝트 저장", false, move |_, _| match doc.save_project(&folder) {
+        self.start_job("저장 중", false, move |_, _| match doc.save_project(&folder) {
             Ok(()) => JobResult::Saved(folder, first),
-            Err(e) => JobResult::Failed(format!("저장 실패: {e:#}")),
+            Err(e) => JobResult::Failed("저장하지 못했습니다".into(), format!("{e:#}")),
         });
     }
 
+    /// Exports one lossless PNG.
     fn run_export(&mut self, dlg: &ExportDialog) {
         let Mode::Editor(ed) = &self.mode else { return };
         let stem = ed
@@ -272,29 +353,19 @@ impl App {
             .or_else(|| ed.doc.sources.first().and_then(|s| Path::new(&s.name).file_stem().map(|x| x.to_string_lossy().into_owned())))
             .unwrap_or_else(|| "결과".into());
         let start_dir = ed.doc.folder.clone().unwrap_or_else(|| self.settings.out_dir.clone());
-        let path = match dlg.format {
-            Format::PngSlices => rfd::FileDialog::new().set_title("조각을 저장할 폴더 선택").set_directory(&start_dir).pick_folder().map(|p| p.join(format!("{stem}_조각"))),
-            f => {
-                let (label, ext) = match f {
-                    Format::Png => ("PNG 이미지", "png"),
-                    Format::Tiff => ("TIFF 이미지", "tif"),
-                    _ => ("PDF 문서", "pdf"),
-                };
-                rfd::FileDialog::new().set_title("내보내기").set_directory(&start_dir).set_file_name(format!("{stem}.{ext}")).add_filter(label, &[ext]).save_file()
-            }
+        let Some(path) = rfd::FileDialog::new().set_title("내보내기").set_directory(&start_dir).set_file_name(format!("{stem}.png")).add_filter("PNG 이미지", &["png"]).save_file() else {
+            return;
         };
-        let Some(path) = path else { return };
         let stores = ed.doc.stores.clone();
         let edl = ed.doc.edl.clone();
-        let format = dlg.format;
-        let opts = ExportOptions { compression: if dlg.best { Compression::Best } else { Compression::Fast }, slice_rows: dlg.slice_rows };
-        self.start_job("내보내기", false, move |st, cancel| {
+        let opts = ExportOptions { compression: if dlg.best { Compression::Best } else { Compression::Fast }, ..Default::default() };
+        self.start_job("내보내는 중", false, move |st, cancel| {
             let view = crate::edl::EditedView::new(&stores, &edl);
             let progress = |p: f32| *st.lock().unwrap() = (p, format!("{:.0}%", p * 100.0));
-            match export::export(&view, format, &path, &opts, &progress, cancel) {
+            match export::export(&view, Format::Png, &path, &opts, &progress, cancel) {
                 Ok(r) => JobResult::Exported(r),
-                Err(e) if cancel.load(Ordering::Relaxed) => JobResult::Failed(format!("내보내기를 취소했습니다 ({e})")),
-                Err(e) => JobResult::Failed(format!("내보내기 실패: {e:#}")),
+                Err(e) if cancel.load(Ordering::Relaxed) => JobResult::Failed("내보내기를 취소했습니다".into(), format!("{e}")),
+                Err(e) => JobResult::Failed("내보내지 못했습니다".into(), format!("{e:#}")),
             }
         });
     }
@@ -315,12 +386,20 @@ impl App {
                 let notes: Vec<String> = doc.sources.iter().flat_map(|s| s.notes.iter().map(move |n| format!("{}: {n}", s.name))).collect();
                 self.mode = Mode::Editor(Box::new(Editor::new(doc)));
                 if !notes.is_empty() {
-                    self.info(notes.join("\n"));
+                    let mut t = Toast::info("열면서 확인할 점");
+                    for n in notes {
+                        t = t.warn(n);
+                    }
+                    self.toast = Some(t);
                 }
             }
-            JobResult::Captured(doc, notes) => {
+            JobResult::Captured(doc, folder, notes) => {
                 self.mode = Mode::Editor(Box::new(Editor::new(doc)));
-                self.info(notes.join("\n"));
+                let mut t = Toast::info("캡처를 저장했습니다").line(folder.display().to_string());
+                for n in notes {
+                    t = t.warn(n);
+                }
+                self.toast = Some(t);
             }
             JobResult::Saved(folder, first) => {
                 if let Mode::Editor(ed) = &mut self.mode {
@@ -328,284 +407,196 @@ impl App {
                     ed.dirty = false;
                 }
                 if first {
-                    self.info(format!("저장했습니다: {}", folder.display()));
+                    self.toast = Some(Toast::info("저장했습니다").line(folder.display().to_string()));
                 }
             }
             JobResult::Exported(r) => {
-                let mut text = match r.files.len() {
-                    0 => "내보냈습니다".to_string(),
-                    1 => format!("내보냈습니다: {}", r.files[0].display()),
-                    n => format!("{n}개 파일로 내보냈습니다: {}", r.files[0].parent().map(|p| p.display().to_string()).unwrap_or_default()),
-                };
-                for w in &r.warnings {
-                    text.push_str("\n⚠ ");
-                    text.push_str(w);
+                let mut t = Toast::info("내보냈습니다");
+                if let Some(f) = r.files.first() {
+                    t = t.line(f.display().to_string());
                 }
-                self.info(text);
+                if !r.warnings.is_empty() {
+                    t = t.warn("높이가 100만 px를 넘어서 일부 뷰어는 이 PNG를 열지 못할 수 있습니다.");
+                }
+                self.toast = Some(t);
             }
-            JobResult::Failed(e) => self.error(e),
+            JobResult::Failed(title, detail) => self.toast = Some(Toast::error(title, detail)),
         }
     }
 
     fn home_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.heading(RichText::new(APP_TITLE).size(28.0));
-                ui.label("Chrome 페이지를 스크롤하며 원본 해상도로 캡처하고, 한 장으로 이어 붙여 손실 없이 편집합니다.");
-            });
-            ui.add_space(24.0);
-            ui.columns(2, |cols| {
-                cols[0].group(|ui| {
-                    ui.heading("1. 캡처");
-                    ui.label("Chrome에서 캡처할 페이지를 열어 두고 시작을 누르세요. 이 창은 잠시 최소화되고, 페이지를 맨 위부터 끝까지 스크롤하며 찍습니다.");
-                    ui.label(RichText::new("캡처 중에는 마우스를 움직이지 마세요. Esc를 누르면 멈춥니다.").weak());
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut self.settings.scroll_to_top, "맨 위로 이동한 뒤 시작 (Home 키)");
-                    ui.horizontal(|ui| {
-                        ui.label("시작 전 대기");
-                        ui.add(egui::DragValue::new(&mut self.settings.start_delay_ms).range(0..=10_000).suffix(" ms"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("저장 폴더");
-                        ui.label(RichText::new(self.settings.out_dir.display().to_string()).monospace());
-                        if ui.button("변경…").clicked() {
-                            if let Some(d) = rfd::FileDialog::new().set_directory(&self.settings.out_dir).pick_folder() {
-                                self.settings.out_dir = d;
-                            }
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, BG);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(96.0);
+                    ui.label(RichText::new(APP_TITLE).font(widgets::semibold(28.0)).color(INK));
+                    ui.add_space(24.0);
+                    self.home_tabs(ui);
+                    ui.add_space(24.0);
+                    widgets::card(24).show(ui, |ui| {
+                        ui.set_width(432.0);
+                        match self.home_tab {
+                            HomeTab::Capture => self.home_capture(ui, &ctx),
+                            HomeTab::Edit => self.home_edit(ui),
                         }
                     });
-                    ui.add_space(8.0);
-                    if ui.add_sized([220.0, 40.0], egui::Button::new(RichText::new("▶ Chrome 캡처 시작").size(16.0))).clicked() {
-                        self.start_capture(&ctx);
-                    }
+                    ui.add_space(48.0);
                 });
-                cols[1].group(|ui| {
-                    ui.heading("2. 편집");
-                    ui.label("캡처가 끝나면 바로 편집기로 넘어옵니다. 이미 가진 이미지나 저장해 둔 프로젝트도 열 수 있습니다.");
-                    ui.label(RichText::new("PNG · JPEG · BMP · TIFF · WebP · GIF. 여러 장을 고르면 위에서 아래로 이어 붙입니다. 창에 끌어다 놓아도 됩니다.").weak());
-                    ui.add_space(8.0);
-                    if ui.add_sized([220.0, 34.0], egui::Button::new("이미지 열기…")).clicked() {
-                        self.pick_and_open();
-                    }
-                    if ui.add_sized([220.0, 34.0], egui::Button::new("프로젝트 폴더 열기…")).clicked() {
-                        self.pick_and_open_project();
+            });
+        });
+    }
+
+    /// 캡처 | 편집: the person mostly captures, so capture comes first and is the default.
+    fn home_tabs(&mut self, ui: &mut egui::Ui) {
+        let w = 2.0 * 96.0 + 2.0 + 8.0;
+        ui.allocate_ui(egui::vec2(w, 40.0), |ui| {
+            egui::Frame::new().fill(BORDER).corner_radius(8).inner_margin(Margin::same(4)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in [(HomeTab::Capture, "캡처"), (HomeTab::Edit, "편집")] {
+                        let on = self.home_tab == tab;
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(96.0, 32.0), egui::Sense::click());
+                        if on {
+                            ui.painter().rect_filled(rect.translate(egui::vec2(0.0, 1.0)), 6, Color32::from_black_alpha(16));
+                            ui.painter().rect_filled(rect, 6, Color32::WHITE);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 6, Color32::from_white_alpha(90));
+                        }
+                        let font = if on { widgets::semibold(14.0) } else { widgets::regular(14.0) };
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, if on { INK } else { TEXT });
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.home_tab = tab;
+                        }
                     }
                 });
             });
         });
     }
 
+    fn home_capture(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
+        let fill = if resp.hovered() { widgets::BLUE_DARK } else { BLUE };
+        ui.painter().rect_filled(rect, 8, fill);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "▶  캡처 시작", widgets::semibold(16.0), Color32::WHITE);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Chrome 창을 맨 위부터 끝까지 스크롤하며 찍습니다. Esc로 멈춥니다.").clicked() {
+            self.start_capture(ctx);
+        }
+        ui.add_space(20.0);
+        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+            let top = ui.cursor().top();
+            ui.painter().hline(ui.max_rect().x_range(), top, egui::Stroke::new(1.0, DIVIDER));
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_height(48.0);
+                add(ui);
+            });
+        };
+        row(ui, &mut |ui| {
+            ui.label(RichText::new("맨 위에서 시작").color(INK));
+            ui.label(RichText::new("· Home 키").color(WEAK));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                widgets::switch(ui, &mut self.settings.scroll_to_top).on_hover_text("캡처 전에 Home 키로 페이지 맨 위로 이동합니다");
+            });
+        });
+        row(ui, &mut |ui| {
+            ui.label(RichText::new("시작 전 대기").color(INK));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let delay = &mut self.settings.start_delay_ms;
+                widgets::tray(ui, 128.0, |ui| {
+                    if widgets::icon_button(ui, "−", 28.0, *delay > 0).clicked() {
+                        *delay = delay.saturating_sub(100);
+                    }
+                    ui.add_sized([64.0, 28.0], egui::DragValue::new(delay).range(0..=10_000).speed(10.0).suffix(" ms"));
+                    if widgets::icon_button(ui, "+", 28.0, *delay < 10_000).clicked() {
+                        *delay = (*delay + 100).min(10_000);
+                    }
+                });
+            });
+        });
+        let mut change = false;
+        row(ui, &mut |ui| {
+            ui.label(RichText::new("저장 폴더").color(INK));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                change = widgets::button(ui, Kind::Ghost, "변경", 28.0, true).clicked();
+                let full = self.settings.out_dir.display().to_string();
+                ui.add(egui::Label::new(RichText::new(short_path(&self.settings.out_dir)).color(TEXT)).truncate()).on_hover_text(full);
+                ui.label(RichText::new("📁").color(WEAK));
+            });
+        });
+        if change && let Some(d) = rfd::FileDialog::new().set_directory(&self.settings.out_dir).pick_folder() {
+            self.settings.out_dir = d;
+        }
+    }
+
+    fn home_edit(&mut self, ui: &mut egui::Ui) {
+        let w = (ui.available_width() - 12.0) / 2.0;
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for (i, (glyph, label, tip)) in [
+                ("📄", "파일 열기", "PNG · JPEG · BMP · TIFF · WebP · GIF, 여러 장이면 위에서 아래로 이어 붙입니다. 창에 끌어다 놓아도 됩니다."),
+                ("📁", "폴더 열기", "저장해 둔 캡처 프로젝트 폴더를 엽니다"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 144.0), egui::Sense::click());
+                let hot = resp.hovered();
+                ui.painter().rect_filled(rect, 12, if hot { Color32::from_rgb(0xf5, 0xf9, 0xfd) } else { Color32::WHITE });
+                ui.painter().rect_stroke(rect, 12, egui::Stroke::new(1.0, if hot { BLUE } else { widgets::LINE }), egui::StrokeKind::Inside);
+                ui.painter().text(rect.center() - egui::vec2(0.0, 16.0), egui::Align2::CENTER_CENTER, glyph, widgets::regular(28.0), BLUE);
+                ui.painter().text(rect.center() + egui::vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, label, widgets::semibold(15.0), INK);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                    pick = Some(i);
+                }
+            }
+        });
+        match pick {
+            Some(0) => self.pick_and_open(),
+            Some(_) => self.pick_and_open_project(),
+            None => {}
+        }
+    }
+
     fn editor_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let Mode::Editor(ed) = &mut self.mode else { return };
-        let mut request = ed.handle_keys(&ctx);
-        let mut go_home = false;
-        let mut open = false;
-        let mut capture = false;
-        let mut crop_msg: Option<(String, bool)> = None;
-        let mut clear_crop = false;
+        // Read before handle_keys, which consumes Tab.
+        if ed.crop_mode && ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+            self.drop_focus_until = ctx.cumulative_pass_nr() + 3;
+        }
+        let mut out = BarOut::default();
+        match ed.handle_keys(&ctx) {
+            Action::Save => out.save = true,
+            Action::Export => out.export = true,
+            Action::None => {}
+        }
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("처음").on_hover_text("처음 화면").clicked() {
-                    go_home = true;
-                }
-                if ui.button("열기…").clicked() {
-                    open = true;
-                }
-                if ui.button("▶ 새 캡처").clicked() {
-                    capture = true;
-                }
-                if ui.button("저장").on_hover_text("프로젝트 저장 (Ctrl+S): 편집 목록만 저장하고 원본은 그대로 둡니다").clicked() {
-                    request = Action::Save;
-                }
-                if ui.button("내보내기…").on_hover_text("PNG · PDF · TIFF (Ctrl+E)").clicked() {
-                    request = Action::Export;
-                }
-                ui.separator();
-                if ui.add_enabled(ed.can_undo(), egui::Button::new("↶")).on_hover_text("실행 취소 (Ctrl+Z)").clicked() {
-                    ed.undo();
-                }
-                if ui.add_enabled(ed.can_redo(), egui::Button::new("↷")).on_hover_text("다시 실행 (Ctrl+Y)").clicked() {
-                    ed.redo();
-                }
-                ui.separator();
-                if ui.button("시작점 [I]").on_hover_text("재생헤드 위치를 자를 구간의 시작으로").clicked() {
-                    ed.in_pt = Some(ed.playhead);
-                }
-                if ui.button("끝점 [O]").on_hover_text("재생헤드 위치를 자를 구간의 끝으로").clicked() {
-                    ed.out_pt = Some(ed.playhead);
-                }
-                if ui.add_enabled(ed.selection().is_some(), egui::Button::new("✂ 구간 잘라내기")).on_hover_text("선택 구간을 지우고 위아래를 붙입니다 (Delete)").clicked() {
-                    ed.cut_selection();
-                }
-                if ui.button("위쪽 전부 자르기").on_hover_text("재생헤드 위를 모두 지웁니다").clicked() {
-                    ed.trim_above();
-                }
-                if ui.button("아래쪽 전부 자르기").on_hover_text("재생헤드 아래를 모두 지웁니다").clicked() {
-                    ed.trim_below();
-                }
-                ui.separator();
-                if ui.button("공백 넣기 [B]").on_hover_text("재생헤드 위치에 빈 영역을 끼워 넣습니다").clicked() {
-                    ed.insert_blank();
-                }
-                ui.add(egui::DragValue::new(&mut ed.blank_height).range(1..=100_000).suffix(" px"));
-                ui.color_edit_button_srgba(&mut ed.blank_color);
-                ui.separator();
-                let mut crop_on = ed.crop_mode;
-                if ui.toggle_value(&mut crop_on, "↔ 양옆 자르기 [C]").on_hover_text("왼쪽·오른쪽 가장자리를 잘라 폭을 줄입니다").changed() {
-                    ed.set_crop_mode(crop_on);
-                }
-                ui.separator();
-                if ui.button("−").clicked() {
-                    ed.zoom_step(false);
-                }
-                let mut pct = ed.zoom * 100.0;
-                if ui.add_sized([68.0, 20.0], egui::DragValue::new(&mut pct).range(0.2..=6400.0).speed(1.0).suffix("%").max_decimals(1)).changed() {
-                    ed.set_zoom(pct / 100.0, None);
-                }
-                if ui.button("+").clicked() {
-                    ed.zoom_step(true);
-                }
-                if ui.button("100%").on_hover_text("원본 픽셀 1:1 (Ctrl+1)").clicked() {
-                    let p = ed.playhead as f64;
-                    ed.set_zoom(1.0, Some(p));
-                }
-                if ui.button("폭 맞춤").on_hover_text("Ctrl+0").clicked() {
-                    ed.fit_width();
+        let bar = egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 12)).stroke(egui::Stroke::new(1.0, BORDER));
+        egui::Panel::top("toolbar").frame(bar).show(ui, |ui| top_bar(ui, ed, &mut out));
+
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 6)).stroke(egui::Stroke::new(1.0, BORDER))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for p in ed.footer_parts() {
+                    ui.label(RichText::new(p).size(12.0).color(TEXT));
                 }
             });
-            if ed.crop_mode {
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    let full = ed.full_width();
-                    let (x0, x1) = ed.crop_bounds();
-                    ui.label(RichText::new("양옆 자르기").strong());
-                    ui.label("왼쪽");
-                    let mut left = x0;
-                    let r = ui.add(egui::DragValue::new(&mut left).range(0..=x1 - 1).suffix(" px")).on_hover_text("왼쪽에서 자를 폭");
-                    if r.changed() {
-                        ed.set_crop_focus(CropEdge::Left);
-                        ed.set_crop_gesture(left, x1);
-                    }
-                    if r.drag_stopped() || r.lost_focus() {
-                        ed.end_crop_gesture();
-                    }
-                    ui.label("오른쪽");
-                    let mut right = full - x1;
-                    let r = ui.add(egui::DragValue::new(&mut right).range(0..=full - x0 - 1).suffix(" px")).on_hover_text("오른쪽에서 자를 폭");
-                    if r.changed() {
-                        ed.set_crop_focus(CropEdge::Right);
-                        ed.set_crop_gesture(x0, full - right);
-                    }
-                    if r.drag_stopped() || r.lost_focus() {
-                        ed.end_crop_gesture();
-                    }
-                    ui.label(RichText::new(format!("→ 남는 폭 {} px (원래 {} px)", fmt_int((x1 - x0) as u64), fmt_int(full as u64))).weak());
-                    ui.separator();
-                    if ui.button("여백 자동 찾기").on_hover_text("양옆에 위아래 끝까지 같은 색인 여백이 있으면 그만큼 자릅니다").clicked() {
-                        crop_msg = Some(match ed.auto_crop_margins() {
-                            Some((a, b)) => (format!("여백을 잘랐습니다: 왼쪽 {} px · 오른쪽 {} px", fmt_int(a as u64), fmt_int((full - b) as u64)), false),
-                            None => ("양옆에 한 가지 색으로 된 여백을 찾지 못했습니다.".to_string(), false),
-                        });
-                    }
-                    if ui.add_enabled(ed.doc.edl.crop_x.is_some(), egui::Button::new("원래 폭")).on_hover_text("양옆 자르기를 없앱니다").clicked() {
-                        ed.set_crop(0, full);
-                    }
-                    if ui.button("완료 [Enter]").clicked() {
-                        ed.set_crop_mode(false);
-                    }
-                });
-            }
-            ui.add_space(2.0);
-        });
-
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.label(RichText::new(ed.status_text()).monospace().size(12.0));
         });
 
         let mut jump = None;
-        let mut restore = None;
-        egui::Panel::right("side").resizable(true).default_size(280.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("편집 목록");
-                let marks = ed.doc.edl.marks(&ed.doc.source_heights());
-                if let Some((x0, x1)) = ed.doc.edl.crop_x {
-                    let full = ed.full_width();
-                    ui.horizontal(|ui| {
-                        if ui.link(format!("↔ 양옆 자름  왼쪽 {} px · 오른쪽 {} px", fmt_int(x0 as u64), fmt_int(full.saturating_sub(x1) as u64))).clicked() {
-                            ed.set_crop_mode(true);
-                        }
-                        if ui.small_button("되돌리기").clicked() {
-                            clear_crop = true;
-                        }
-                    });
+        let side = egui::Frame::new().fill(Color32::WHITE).inner_margin(Margin::symmetric(12, 16)).stroke(egui::Stroke::new(1.0, BORDER));
+        egui::Panel::right("side").frame(side).resizable(false).exact_size(280.0).show(ui, |ui| {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                if widgets::button(ui, Kind::Tool, "⌨  단축키 보기", 32.0, true).clicked() {
+                    self.show_keys = !self.show_keys;
                 }
-                if marks.is_empty() && ed.doc.edl.crop_x.is_none() {
-                    ui.label(RichText::new("아직 편집하지 않았습니다. 원본은 항상 그대로 남습니다.").weak());
-                }
-                for m in &marks {
-                    ui.horizontal(|ui| {
-                        if ui.link(mark_label(m)).clicked() {
-                            jump = Some(m.at());
-                        }
-                        if ui.small_button("되돌리기").clicked() {
-                            restore = Some(*m);
-                        }
-                    });
-                }
-                if let Some(st) = &ed.doc.stitch {
-                    ui.separator();
-                    ui.heading("이음매");
-                    ui.label(format!("프레임 {}장 · 고정 머리글 {} px · 고정 바닥글 {} px · 오른쪽 {} px 제외", st.frames, st.top_band, st.bottom_band, st.crop_right));
-                    let mut any = false;
-                    for &(seam, conf) in &st.seams {
-                        let amb = st.ambiguous.contains(&seam);
-                        if conf >= 0.9 && !amb {
-                            continue;
-                        }
-                        any = true;
-                        let out = ed.doc.edl.output_row_of(0, seam);
-                        let why = if amb { "반복 무늬라 위치가 여러 곳에 맞음" } else { "겹치는 부분이 적거나 다름" };
-                        let text = format!("⚠ {}행  신뢰도 {:.2}  ({why})", out.map(|o| fmt_int(o as u64)).unwrap_or_else(|| "잘림".into()), conf);
-                        if ui.link(RichText::new(text).color(Color32::from_rgb(230, 130, 0))).clicked() {
-                            if let Some(o) = out {
-                                jump = Some(o);
-                            }
-                        }
-                    }
-                    if !any {
-                        ui.label(RichText::new("모든 이음매가 정확히 맞았습니다.").weak());
-                    } else {
-                        ui.label(RichText::new("이음매 근처를 확대해서 겹친 줄이 있으면 구간을 잘라내세요. 원본 프레임은 frames 폴더에 있습니다.").weak());
-                    }
-                }
-                ui.separator();
-                ui.heading("원본");
-                for (i, s) in ed.doc.sources.iter().enumerate() {
-                    let st = &ed.doc.stores[i];
-                    ui.label(format!("{}. {}  ({} × {} px)", i + 1, s.name, fmt_int(st.width() as u64), fmt_int(st.height() as u64)));
-                    for n in &s.notes {
-                        ui.label(RichText::new(format!("  · {n}")).weak());
-                    }
-                }
-                if let Some(f) = &ed.doc.folder {
-                    ui.label(RichText::new(format!("프로젝트: {}", f.display())).weak());
-                }
-                ui.separator();
-                ui.label(RichText::new("조작: 드래그 = 구간 선택 · 클릭 = 재생헤드 · 휠 = 스크롤 · Ctrl+휠 = 확대/축소 · 가운데/오른쪽 드래그 = 이동 · ↑↓ 1px, Shift 10px, Ctrl 100px · I/O = 시작점/끝점 · Delete = 잘라내기 · B = 공백 · C = 양옆 자르기 (노란 선 드래그, ←→, Tab, Enter)").weak().size(11.5));
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| side_panel(ui, ed, &mut jump));
+                });
             });
         });
-        if let Some(m) = restore {
-            ed.restore_mark(m);
-        }
-        if clear_crop {
-            let full = ed.full_width();
-            ed.set_crop(0, full);
-        }
         if let Some(j) = jump {
             ed.jump_to(j);
         }
@@ -613,104 +604,128 @@ impl App {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ed.show_canvas(ui, &mut self.tiles);
         });
-        if let Some(m) = crop_msg {
-            self.message = Some(m);
+        // In crop mode Tab switches the edge; keep egui from also moving keyboard focus into
+        // the width fields (it does so a frame later), which would swallow the arrow keys.
+        let pass = ctx.cumulative_pass_nr();
+        if pass <= self.drop_focus_until && let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
         }
 
-        if open {
-            self.pick_and_open();
+        if let Some(t) = out.crop_msg.take() {
+            self.toast = Some(t);
         }
-        if capture {
+        if out.capture {
             self.guard_discard(|app| {
                 app.pending_capture = true;
             });
         }
-        if go_home {
+        if out.go_home {
             self.guard_discard(|app| app.mode = Mode::Home);
         }
-        match request {
-            Action::Save => self.save_project(),
-            Action::Export => {
-                if self.export_dlg.is_none() {
-                    self.export_dlg = Some(ExportDialog { format: Format::Png, best: false, slice_rows: 8192 });
-                }
-            }
-            Action::None => {}
+        if out.save {
+            self.save_project();
+        }
+        if out.export && self.export_dlg.is_none() {
+            self.export_dlg = Some(ExportDialog { best: false });
         }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.job {
             let (p, text) = job.status.lock().unwrap().clone();
-            egui::Modal::new(egui::Id::unique("job")).show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                ui.heading(&job.title);
-                ui.label(text);
+            egui::Modal::new(egui::Id::unique("job")).frame(widgets::dialog_frame()).show(ctx, |ui| {
+                ui.set_width(352.0);
+                ui.horizontal(|ui| {
+                    if p <= 0.0 {
+                        ui.add(egui::Spinner::new().size(20.0).color(BLUE));
+                    }
+                    ui.label(RichText::new(&job.title).font(widgets::semibold(16.0)).color(INK));
+                    if p > 0.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.0}%", p * 100.0)).font(widgets::semibold(13.0)).color(INK));
+                        });
+                    }
+                });
+                ui.add_space(4.0);
                 if p > 0.0 {
-                    ui.add(egui::ProgressBar::new(p));
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 4, DIVIDER);
+                    let mut done = rect;
+                    done.set_width(rect.width() * p.clamp(0.0, 1.0));
+                    ui.painter().rect_filled(done, 4, BLUE);
+                    if !text.ends_with('%') {
+                        ui.label(RichText::new(&text).color(WEAK));
+                    }
                 } else {
-                    ui.spinner();
+                    ui.label(RichText::new(&text).color(TEXT));
                 }
-                if ui.button("취소").clicked() {
-                    job.cancel.store(true, Ordering::Relaxed);
-                }
+                ui.add_space(16.0);
+                widgets::right_buttons(ui, |ui| {
+                    if widgets::button(ui, Kind::Secondary, "취소", 32.0, true).clicked() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                });
             });
         }
         if let Some(dlg) = &mut self.export_dlg {
             let mut go = false;
             let mut close = false;
-            let height = match &self.mode {
+            let (w, h) = match &self.mode {
                 Mode::Editor(ed) => (ed.width(), ed.height()),
                 _ => (0, 0),
             };
-            egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
-                ui.set_min_width(420.0);
-                ui.heading("내보내기");
-                ui.label(format!("{} × {} px, 무손실", fmt_int(height.0 as u64), fmt_int(height.1 as u64)));
-                ui.add_space(6.0);
-                ui.radio_value(&mut dlg.format, Format::Png, "PNG 한 장");
-                ui.radio_value(&mut dlg.format, Format::PngSlices, "PNG 여러 조각 (아주 긴 이미지를 보기 좋게 나눔)");
-                ui.radio_value(&mut dlg.format, Format::Tiff, "TIFF (Deflate 무손실, 4 GB를 넘으면 BigTIFF)");
-                ui.radio_value(&mut dlg.format, Format::Pdf, "PDF (조각마다 한 페이지, 무손실)");
-                if matches!(dlg.format, Format::PngSlices | Format::Pdf) {
+            let resp = egui::Modal::new(egui::Id::unique("export")).frame(widgets::dialog_frame()).show(ctx, |ui| {
+                ui.set_width(392.0);
+                ui.label(RichText::new("내보내기").font(widgets::semibold(16.0)).color(INK));
+                ui.add_space(8.0);
+                egui::Frame::new().fill(BG).corner_radius(8).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label("조각 최대 높이");
-                        ui.add(egui::DragValue::new(&mut dlg.slice_rows).range(256..=65_535).suffix(" px"));
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 8, BLUE_BG);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "PNG", widgets::semibold(11.0), BLUE);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("PNG 한 장 · 무손실").font(widgets::semibold(13.0)).color(INK));
+                            ui.label(RichText::new(format!("{} × {} px", fmt_int(w as u64), fmt_int(h as u64))).color(WEAK));
+                        });
                     });
-                }
-                if dlg.format == Format::Png && height.1 > 1_000_000 {
-                    ui.colored_label(Color32::from_rgb(230, 130, 0), "높이가 100만 px를 넘으면 일부 뷰어가 이 PNG를 열지 못합니다. 조각이나 PDF도 함께 만들어 두세요.");
-                } else if dlg.format == Format::Png && (height.0 as u64 * height.1 as u64) > 500_000_000 {
-                    ui.colored_label(Color32::from_rgb(230, 130, 0), "5억 픽셀이 넘어서 Windows 사진 앱이나 브라우저가 못 열 수 있습니다.");
-                }
-                ui.checkbox(&mut dlg.best, "더 작게 압축 (느림, 화질은 같음)");
-                ui.add_space(6.0);
+                });
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("저장 위치 선택…").clicked() {
-                        go = true;
-                    }
-                    if ui.button("닫기").clicked() {
-                        close = true;
-                    }
+                    ui.checkbox(&mut dlg.best, RichText::new("더 작게 압축").color(widgets::BODY));
+                    ui.label(RichText::new("· 느림, 화질은 같음").color(WEAK));
+                });
+                if h > export::png::LIBPNG_DEFAULT_MAX_ROWS {
+                    ui.label(RichText::new("높이가 100만 px를 넘으면 일부 뷰어가 이 PNG를 열지 못합니다. 아래쪽을 잘라 두 번에 나눠 내보내는 방법도 있습니다.").color(WARN_INK));
+                } else if w as u64 * h as u64 > 500_000_000 {
+                    ui.label(RichText::new("5억 픽셀이 넘어서 Windows 사진 앱이나 브라우저가 못 열 수 있습니다.").color(WARN_INK));
+                }
+                ui.add_space(16.0);
+                widgets::right_buttons(ui, |ui| {
+                    go = widgets::button(ui, Kind::Primary, "저장 위치 선택…", 32.0, true).clicked();
+                    close = widgets::button(ui, Kind::Secondary, "닫기", 32.0, true).clicked();
                 });
             });
             if go {
                 let d = self.export_dlg.take().unwrap();
                 self.run_export(&d);
-            } else if close {
+            } else if close || resp.should_close() {
                 self.export_dlg = None;
             }
         }
         if self.confirm_discard.is_some() {
             let mut choice = None;
-            egui::Modal::new(egui::Id::unique("discard")).show(ctx, |ui| {
-                ui.heading("저장하지 않은 편집이 있습니다");
+            egui::Modal::new(egui::Id::unique("discard")).frame(widgets::dialog_frame()).show(ctx, |ui| {
+                ui.set_width(372.0);
+                ui.label(RichText::new("저장하지 않은 편집이 있습니다").font(widgets::semibold(16.0)).color(INK));
+                ui.add_space(8.0);
                 ui.label("계속하면 저장하지 않은 편집 목록은 사라집니다. 원본 이미지는 그대로입니다.");
-                ui.horizontal(|ui| {
-                    if ui.button("버리고 계속").clicked() {
+                ui.add_space(16.0);
+                widgets::right_buttons(ui, |ui| {
+                    if widgets::button(ui, Kind::Danger, "버리고 계속", 32.0, true).clicked() {
                         choice = Some(true);
                     }
-                    if ui.button("취소").clicked() {
+                    if widgets::button(ui, Kind::Secondary, "취소", 32.0, true).clicked() {
                         choice = Some(false);
                     }
                 });
@@ -725,27 +740,364 @@ impl App {
                 }
             }
         }
-        if let Some((text, is_err)) = self.message.clone() {
-            let mut close = false;
-            egui::Window::new(if is_err { "문제가 생겼습니다" } else { "알림" })
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -40.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width(560.0);
-                    if is_err {
-                        ui.colored_label(Color32::from_rgb(220, 60, 60), &text);
-                    } else {
-                        ui.label(&text);
-                    }
-                    if ui.button("확인").clicked() {
-                        close = true;
+        if self.show_keys {
+            let mut open = true;
+            egui::Window::new("단축키").open(&mut open).collapsible(false).resizable(false).default_width(360.0).show(ctx, |ui| {
+                egui::Grid::new("keys").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    for (k, what) in KEYS {
+                        ui.label(RichText::new(*k).font(widgets::semibold(12.0)).color(INK));
+                        ui.label(*what);
+                        ui.end_row();
                     }
                 });
+            });
+            self.show_keys = open;
+        }
+        if let Some(t) = self.toast.clone() {
+            let mut close = false;
+            egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -48.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+                widgets::card(16).shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(30) }).show(ui, |ui| {
+                    ui.set_width(448.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 10.0, if t.error { RED } else { BLUE });
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, if t.error { "!" } else { "✓" }, widgets::semibold(12.0), Color32::WHITE);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&t.title).font(widgets::semibold(13.0)).color(INK));
+                            for (line, warn) in &t.lines {
+                                ui.add(egui::Label::new(RichText::new(line).color(if *warn { WARN_INK } else { WEAK })).wrap());
+                            }
+                            ui.add_space(8.0);
+                            widgets::right_buttons(ui, |ui| {
+                                close = widgets::button(ui, Kind::Primary, "확인", 32.0, true).clicked();
+                            });
+                        });
+                    });
+                });
+            });
             if close {
-                self.message = None;
+                self.toast = None;
             }
         }
+    }
+}
+
+/// The shortcut list behind "단축키 보기".
+const KEYS: &[(&str, &str)] = &[
+    ("드래그", "지울 구간 선택"),
+    ("클릭", "재생헤드 옮기기"),
+    ("휠 · Ctrl+휠", "스크롤 · 확대/축소"),
+    ("가운데·오른쪽 드래그", "화면 이동"),
+    ("↑ ↓", "재생헤드 1px (Shift 10, Ctrl 100)"),
+    ("I · O", "구간 시작점 · 끝점"),
+    ("Delete", "구간 자르기"),
+    ("Esc", "선택 취소"),
+    ("B", "공백 넣기 (우클릭으로 높이·색)"),
+    ("C", "양옆 자르기 (노란 선 드래그, ←→, Tab, Enter)"),
+    ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
+    ("Ctrl+0 · Ctrl+1", "좌우 여백 맞춤 · 100%"),
+    ("Ctrl+S", "저장"),
+    ("Ctrl+Shift+S", "내보내기"),
+];
+
+/// The editor's top bar. Wraps the right-hand group onto a second row when the window is narrow.
+fn top_bar(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
+    const RIGHT_W: f32 = 480.0;
+    let mut wrap = false;
+    ui.horizontal(|ui| {
+        bar_left(ui, ed, out);
+        wrap = ui.available_width() < RIGHT_W + 140.0;
+        if !wrap {
+            bar_right(ui, ed, out);
+        }
+    });
+    if wrap {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| bar_right(ui, ed, out));
+    }
+}
+
+fn doc_name(ed: &Editor) -> String {
+    ed.doc
+        .folder
+        .as_ref()
+        .and_then(|f| f.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .or_else(|| ed.doc.sources.first().map(|s| s.name.clone()))
+        .unwrap_or_default()
+}
+
+fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
+    if widgets::icon_button(ui, "←", 32.0, true).on_hover_text("처음 화면으로").clicked() {
+        out.go_home = true;
+    }
+    ui.allocate_ui_with_layout(egui::vec2(160.0, 32.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add(egui::Label::new(RichText::new(doc_name(ed)).font(widgets::semibold(14.0)).color(INK)).truncate());
+        let (state, color) = if ed.dirty { ("저장 안 됨", WEAK) } else { ("저장됨", WEAK) };
+        ui.label(RichText::new(state).size(12.0).color(color));
+    });
+    widgets::vsep(ui, 8.0);
+    if ed.crop_mode {
+        crop_controls(ui, ed);
+        return;
+    }
+    history_button(ui, ed, true);
+    history_button(ui, ed, false);
+    ui.add_space(4.0);
+    widgets::tray(ui, 252.0, |ui| {
+        if widgets::button(ui, Kind::Tool, "위쪽 전부", 28.0, true).on_hover_text("재생헤드 위쪽 전부 자르기").clicked() {
+            ed.trim_above();
+        }
+        if widgets::button(ui, Kind::Tool, "아래쪽 전부", 28.0, true).on_hover_text("재생헤드 아래쪽 전부 자르기").clicked() {
+            ed.trim_below();
+        }
+        let has = ed.selection().is_some();
+        let tip = if has { "선택 구간 자르기 (Delete)" } else { "먼저 지울 구간을 드래그해서 선택하세요" };
+        if widgets::button_colored(ui, Kind::Tool, "구간 자르기", 28.0, has, Some(widgets::RED_DARK)).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+            ed.cut_selection();
+        }
+    });
+    let blank = widgets::button(ui, Kind::Tool, "공백 넣기", 32.0, true).on_hover_text(format!("재생헤드 위치에 {} px 빈 영역 (B) · 우클릭: 높이와 색", fmt_int(ed.blank_height as u64)));
+    if blank.clicked() {
+        ed.insert_blank();
+    }
+    blank.context_menu(|ui| {
+        ui.horizontal(|ui| {
+            ui.label("높이");
+            ui.add(egui::DragValue::new(&mut ed.blank_height).range(1..=100_000).suffix(" px"));
+        });
+        ui.horizontal(|ui| {
+            ui.label("색");
+            ui.color_edit_button_srgba(&mut ed.blank_color);
+        });
+    });
+    widgets::vsep(ui, 4.0);
+}
+
+/// Undo or redo, with the history list on right-click (like a browser's back button).
+fn history_button(ui: &mut egui::Ui, ed: &mut Editor, undo: bool) {
+    let (glyph, tip, enabled) = if undo { ("↶", "실행 취소 (Ctrl+Z) · 우클릭: 기록", ed.can_undo()) } else { ("↷", "다시 실행 (Ctrl+Y) · 우클릭: 기록", ed.can_redo()) };
+    let resp = widgets::icon_button(ui, glyph, 32.0, enabled).on_hover_text(tip);
+    if resp.clicked() {
+        if undo { ed.undo() } else { ed.redo() }
+    }
+    if !enabled {
+        return;
+    }
+    let labels: Vec<String> = if undo { ed.undo_labels() } else { ed.redo_labels() }.into_iter().map(String::from).collect();
+    let mut pick = None;
+    resp.context_menu(|ui| {
+        ui.set_width(264.0);
+        ui.label(RichText::new(if undo { "되돌릴 편집" } else { "다시 할 편집" }).font(widgets::semibold(12.0)).color(WEAK));
+        let item = |ui: &mut egui::Ui, text: String, now: bool| {
+            let b = egui::Button::new(RichText::new(text).color(widgets::BODY)).frame_when_inactive(false).min_size(egui::vec2(264.0, 28.0));
+            let b = if now { b.right_text(RichText::new("지금").size(12.0).color(WEAK)) } else { b };
+            ui.add(b).clicked()
+        };
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            for (i, l) in labels.iter().enumerate() {
+                if item(ui, l.clone(), undo && i == 0) {
+                    pick = Some(i + 1);
+                    ui.close();
+                }
+            }
+        });
+        if undo {
+            ui.separator();
+            if item(ui, "처음 상태로".into(), false) {
+                pick = Some(labels.len());
+                ui.close();
+            }
+        }
+    });
+    if let Some(n) = pick {
+        if undo { ed.undo_steps(n) } else { ed.redo_steps(n) }
+    }
+}
+
+/// Side-crop mode: the mode chip and the two widths, in place of the edit buttons.
+fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
+    egui::Frame::new().fill(YELLOW_BG).corner_radius(6).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::dot(ui, YELLOW, false);
+            ui.label(RichText::new("양옆 자르기").font(widgets::semibold(13.0)).color(YELLOW_INK));
+        });
+    })
+    .response
+    .on_hover_text("노란 선을 끌거나 남길 폭을 드래그하세요 · ←→ 선택한 선 1px (Shift 10, Ctrl 100) · Tab 선 바꾸기 · Enter 완료");
+    let full = ed.full_width();
+    let (x0, x1) = ed.crop_bounds();
+    ui.label("왼쪽");
+    let mut left = x0;
+    let r = ui.add_sized([88.0, 32.0], egui::DragValue::new(&mut left).range(0..=x1 - 1).suffix(" px")).on_hover_text("왼쪽에서 자를 폭");
+    if r.changed() {
+        ed.set_crop_focus(CropEdge::Left);
+        ed.set_crop_gesture(left, x1);
+    }
+    if r.drag_stopped() || r.lost_focus() {
+        ed.end_crop_gesture();
+    }
+    ui.label("오른쪽");
+    let mut right = full - x1;
+    let r = ui.add_sized([88.0, 32.0], egui::DragValue::new(&mut right).range(0..=full - x0 - 1).suffix(" px")).on_hover_text("오른쪽에서 자를 폭");
+    if r.changed() {
+        ed.set_crop_focus(CropEdge::Right);
+        ed.set_crop_gesture(x0, full - right);
+    }
+    if r.drag_stopped() || r.lost_focus() {
+        ed.end_crop_gesture();
+    }
+}
+
+/// Right-hand side of the bar: what the edit is about now, zoom, then the file actions.
+fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ed.crop_mode {
+            if widgets::button(ui, Kind::Primary, "완료", 32.0, true).on_hover_text("완료 (Enter)").clicked() {
+                ed.set_crop_mode(false);
+            }
+            let full = ed.full_width();
+            if widgets::button(ui, Kind::Secondary, "원래 폭", 32.0, ed.doc.edl.crop_x.is_some()).on_hover_text("양옆 자르기를 없앱니다").clicked() {
+                ed.set_crop(0, full);
+            }
+            if widgets::button(ui, Kind::Tool, "여백 자동 찾기", 32.0, true).on_hover_text("양옆에 위아래 끝까지 같은 색인 여백이 있으면 그만큼 자릅니다").clicked() {
+                out.crop_msg = Some(match ed.auto_crop_margins() {
+                    Some((a, b)) => Toast::info("여백을 잘랐습니다").line(format!("왼쪽 {} px · 오른쪽 {} px", fmt_int(a as u64), fmt_int((full - b) as u64))),
+                    None => Toast::info("양옆에 한 가지 색으로 된 여백을 찾지 못했습니다"),
+                });
+            }
+        } else {
+            if widgets::button(ui, Kind::Primary, "내보내기", 32.0, true).on_hover_text("내보내기 (Ctrl+Shift+S)").clicked() {
+                out.export = true;
+            }
+            if widgets::button(ui, Kind::Secondary, "저장", 32.0, true).on_hover_text("저장 (Ctrl+S): 편집 목록만 저장하고 원본은 그대로 둡니다").clicked() {
+                out.save = true;
+            }
+            if widgets::button(ui, Kind::Secondary, "새 캡처", 32.0, true).clicked() {
+                out.capture = true;
+            }
+        }
+        widgets::vsep(ui, 4.0);
+        if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 (Ctrl+0): 가로폭을 창에 맞춥니다").clicked() {
+            ed.fit_width();
+        }
+        widgets::tray(ui, 120.0, |ui| {
+            if widgets::icon_button(ui, "−", 28.0, true).on_hover_text("축소 (Ctrl+−)").clicked() {
+                ed.zoom_step(false);
+            }
+            let mut pct = ed.zoom * 100.0;
+            let r = ui.add_sized([56.0, 28.0], egui::DragValue::new(&mut pct).range(0.2..=6400.0).speed(1.0).suffix("%").max_decimals(0)).on_hover_text("배율 · Ctrl+1 = 100%");
+            if r.changed() {
+                ed.set_zoom(pct / 100.0, None);
+            }
+            if widgets::icon_button(ui, "+", 28.0, true).on_hover_text("확대 (Ctrl++)").clicked() {
+                ed.zoom_step(true);
+            }
+        });
+        // Whatever is left in the middle shows the state of the current edit.
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            if ed.crop_mode {
+                let (x0, x1) = ed.crop_bounds();
+                ui.add(egui::Label::new(RichText::new(format!("→ 남는 폭 {} px", fmt_int((x1 - x0) as u64))).color(WEAK)).truncate())
+                    .on_hover_text(format!("원래 {} px", fmt_int(ed.full_width() as u64)));
+            } else if let Some((a, b)) = ed.selection() {
+                selection_chip(ui, ed, b - a);
+            } else {
+                ui.add(egui::Label::new(RichText::new("드래그해서 지울 구간 선택").color(WEAK)).truncate());
+            }
+        });
+    });
+}
+
+/// "154 px 선택 ×": the selection, with a button that clears it.
+fn selection_chip(ui: &mut egui::Ui, ed: &mut Editor, rows: u32) {
+    let mut clear = false;
+    egui::Frame::new().fill(BLUE_BG).corner_radius(6).inner_margin(Margin { left: 12, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::dot(ui, BLUE, false);
+            ui.label(RichText::new(format!("{} px 선택", fmt_int(rows as u64))).font(widgets::semibold(13.0)).color(BLUE_INK));
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 4, Color32::from_rgb(0xd6, 0xe8, 0xf7));
+            }
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "×", widgets::regular(16.0), BLUE_INK);
+            clear = resp.on_hover_text("선택 취소 (Esc)").clicked();
+        });
+    });
+    if clear {
+        ed.in_pt = None;
+        ed.out_pt = None;
+    }
+}
+
+/// Seams to check and where the image came from.
+fn side_panel(ui: &mut egui::Ui, ed: &Editor, jump: &mut Option<u32>) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    if let Some(st) = &ed.doc.stitch {
+        let weak: Vec<(u32, f32, bool)> = st
+            .seams
+            .iter()
+            .filter_map(|&(seam, conf)| {
+                let amb = st.ambiguous.contains(&seam);
+                (conf < 0.9 || amb).then_some((seam, conf, amb))
+            })
+            .collect();
+        if !weak.is_empty() {
+            widgets::section_title(ui, &format!("확인할 이음매 {}", weak.len()));
+            for (seam, conf, amb) in weak {
+                let out = ed.doc.edl.output_row_of(0, seam);
+                let row = widgets::list_row(ui, out.is_some(), |ui| {
+                    widgets::dot(ui, ORANGE, true);
+                    ui.label(RichText::new(out.map(|o| format!("{}행", fmt_int(o as u64))).unwrap_or_else(|| "잘려 나감".into())).color(INK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(if amb { "반복 무늬".to_string() } else { format!("일치 {:.0}%", conf * 100.0) }).color(WEAK));
+                    });
+                });
+                let why = if amb { "반복 무늬라 위치가 여러 곳에 맞습니다" } else { "겹치는 부분이 적거나 다릅니다" };
+                if row.on_hover_text(format!("{why}. 확대해서 겹친 줄이 있으면 구간을 자르세요.")).clicked() {
+                    *jump = out;
+                }
+            }
+            ui.add_space(20.0);
+        }
+    }
+    widgets::section_title(ui, "원본");
+    for (i, s) in ed.doc.sources.iter().enumerate() {
+        let st = &ed.doc.stores[i];
+        widgets::list_row(ui, false, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(RichText::new(&s.name).color(INK)).truncate());
+                let mut info = format!("{} × {} px", fmt_int(st.width() as u64), fmt_int(st.height() as u64));
+                if let Some(stitch) = ed.doc.stitch.as_ref().filter(|_| ed.doc.sources.len() == 1) {
+                    info.push_str(&format!(" · 프레임 {}장", stitch.frames));
+                }
+                ui.label(RichText::new(info).color(WEAK));
+                for n in &s.notes {
+                    ui.add(egui::Label::new(RichText::new(n).color(WARN_INK)).wrap());
+                }
+            });
+        });
+    }
+    if let Some(f) = &ed.doc.folder {
+        widgets::list_row(ui, false, |ui| {
+            ui.add(egui::Label::new(RichText::new(f.display().to_string()).size(12.0).color(WEAK)).wrap());
+        });
+    }
+}
+
+/// The last two parts of a path ("Pictures\스크롤 캡처").
+fn short_path(p: &Path) -> String {
+    let parts: Vec<_> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].clone(),
+        n => format!("{}\\{}", parts[n - 2], parts[n - 1]),
     }
 }
 
@@ -771,11 +1123,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         // Window title shows the document and unsaved state.
         let title = match &self.mode {
-            Mode::Editor(ed) => {
-                let name = ed.doc.folder.as_ref().and_then(|f| f.file_name()).map(|s| s.to_string_lossy().into_owned())
-                    .or_else(|| ed.doc.sources.first().map(|s| s.name.clone())).unwrap_or_default();
-                format!("{}{} - {APP_TITLE}", if ed.dirty { "● " } else { "" }, name)
-            }
+            Mode::Editor(ed) => format!("{}{} - {APP_TITLE}", if ed.dirty { "● " } else { "" }, doc_name(ed)),
             Mode::Home => APP_TITLE.to_string(),
         };
         if title != self.last_title {

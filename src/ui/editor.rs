@@ -14,6 +14,16 @@ pub const MIN_ZOOM: f32 = 0.002;
 pub const MAX_ZOOM: f32 = 64.0;
 const RULER_W: f32 = 64.0;
 const MINIMAP_W: f32 = 72.0;
+/// Gap between the page and the canvas edge when the width is fitted.
+const PAGE_INSET: f32 = 24.0;
+
+pub const BLUE: Color32 = Color32::from_rgb(0x0a, 0x6f, 0xc2);
+pub const RED: Color32 = Color32::from_rgb(0xe5, 0x38, 0x3b);
+const MAGENTA: Color32 = Color32::from_rgb(0xc0, 0x26, 0xb0);
+const ORANGE: Color32 = Color32::from_rgb(0xe0, 0x70, 0x00);
+const YELLOW: Color32 = Color32::from_rgb(0xff, 0xc4, 0x00);
+const CANVAS_BG: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xeb);
+const WEAK: Color32 = Color32::from_rgb(0x6e, 0x73, 0x7b);
 
 pub enum Action {
     None,
@@ -35,10 +45,17 @@ enum CropDrag {
     Range(u32),
 }
 
+/// One step of edit history: the document state on the other side of the edit, and what the
+/// edit was ("640 px 잘라냄 · 12,480행").
+struct Step {
+    edl: Edl,
+    label: String,
+}
+
 pub struct Editor {
     pub doc: Document,
-    undo: Vec<Edl>,
-    redo: Vec<Edl>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// Physical screen pixels per image pixel (1.0 = 100%).
     pub zoom: f32,
     scroll_y: f64,
@@ -131,13 +148,13 @@ impl Editor {
         }
     }
 
-    fn apply(&mut self, f: impl FnOnce(&mut Edl)) {
+    fn apply(&mut self, label: String, f: impl FnOnce(&mut Edl)) {
         let old_x0 = self.shown_x().0;
         self.crop_gesture = false;
         let before = self.doc.edl.clone();
         f(&mut self.doc.edl);
         if self.doc.edl != before {
-            self.undo.push(before);
+            self.undo.push(Step { edl: before, label });
             self.redo.clear();
             self.dirty = true;
         }
@@ -163,7 +180,8 @@ impl Editor {
         let old_x0 = self.shown_x().0;
         self.crop_gesture = false;
         if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.doc.edl, prev));
+            let edl = std::mem::replace(&mut self.doc.edl, prev.edl);
+            self.redo.push(Step { edl, label: prev.label });
             self.dirty = true;
             self.clamp();
             self.keep_view(old_x0);
@@ -174,16 +192,40 @@ impl Editor {
         let old_x0 = self.shown_x().0;
         self.crop_gesture = false;
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.doc.edl, next));
+            let edl = std::mem::replace(&mut self.doc.edl, next.edl);
+            self.undo.push(Step { edl, label: next.label });
             self.dirty = true;
             self.clamp();
             self.keep_view(old_x0);
         }
     }
 
+    /// What each undo step would take back, newest first.
+    pub fn undo_labels(&self) -> Vec<&str> {
+        self.undo.iter().rev().map(|s| s.label.as_str()).collect()
+    }
+
+    /// What each redo step would do again, next first.
+    pub fn redo_labels(&self) -> Vec<&str> {
+        self.redo.iter().rev().map(|s| s.label.as_str()).collect()
+    }
+
+    /// Undoes `n` steps at once (from the history list).
+    pub fn undo_steps(&mut self, n: usize) {
+        for _ in 0..n {
+            self.undo();
+        }
+    }
+
+    pub fn redo_steps(&mut self, n: usize) {
+        for _ in 0..n {
+            self.redo();
+        }
+    }
+
     pub fn cut_selection(&mut self) {
         if let Some((a, b)) = self.selection() {
-            self.apply(|e| e.cut(a, b));
+            self.apply(format!("{} px 잘라냄 · {}행", fmt_int((b - a) as u64), fmt_int(a as u64)), |e| e.cut(a, b));
             self.playhead = a;
             self.in_pt = None;
             self.out_pt = None;
@@ -192,7 +234,7 @@ impl Editor {
 
     pub fn trim_above(&mut self) {
         let p = self.playhead;
-        self.apply(|e| e.trim_top(p));
+        self.apply(format!("위쪽 {} px 잘라냄", fmt_int(p as u64)), |e| e.trim_top(p));
         self.playhead = 0;
         self.in_pt = None;
         self.out_pt = None;
@@ -201,14 +243,15 @@ impl Editor {
 
     pub fn trim_below(&mut self) {
         let p = self.playhead;
-        self.apply(|e| e.trim_bottom(p));
+        let n = self.height().saturating_sub(p);
+        self.apply(format!("아래쪽 {} px 잘라냄", fmt_int(n as u64)), |e| e.trim_bottom(p));
         self.in_pt = None;
         self.out_pt = None;
     }
 
     pub fn insert_blank(&mut self) {
         let (p, h, c) = (self.playhead, self.blank_height, self.blank_color.to_srgba_unmultiplied());
-        self.apply(|e| e.insert_blank(p, h, c));
+        self.apply(format!("{} px 공백 · {}행", fmt_int(h as u64), fmt_int(p as u64)), |e| e.insert_blank(p, h, c));
     }
 
     /// Turns side-crop mode on or off. In crop mode the whole width is shown.
@@ -227,7 +270,7 @@ impl Editor {
     /// Sets the kept columns as one undo step.
     pub fn set_crop(&mut self, x0: u32, x1: u32) {
         let full = self.full_width();
-        self.apply(|e| e.set_crop(x0, x1, full));
+        self.apply(crop_label(x0, x1, full), |e| e.set_crop(x0, x1, full));
     }
 
     /// Changes the kept columns during a drag or while a value is being typed; the whole
@@ -235,9 +278,12 @@ impl Editor {
     pub fn set_crop_gesture(&mut self, x0: u32, x1: u32) {
         let full = self.full_width();
         if !self.crop_gesture {
-            self.undo.push(self.doc.edl.clone());
+            self.undo.push(Step { edl: self.doc.edl.clone(), label: String::new() });
             self.redo.clear();
             self.crop_gesture = true;
+        }
+        if let Some(step) = self.undo.last_mut() {
+            step.label = crop_label(x0.min(full), x1.min(full), full);
         }
         let old_x0 = self.shown_x().0;
         self.doc.edl.set_crop(x0, x1, full);
@@ -249,13 +295,13 @@ impl Editor {
         if self.crop_gesture {
             self.crop_gesture = false;
             // A gesture that ended where it started leaves no undo step.
-            if self.undo.last() == Some(&self.doc.edl) {
+            if self.undo.last().map(|s| &s.edl) == Some(&self.doc.edl) {
                 self.undo.pop();
             }
         }
     }
 
-    /// Moves the focused crop edge by `delta` columns (one undo step).
+    /// Moves the focused crop edge by `delta` columns. Presses in a row make one undo step.
     pub fn nudge_crop(&mut self, delta: i64) {
         let full = self.full_width() as i64;
         let (x0, x1) = self.crop_bounds();
@@ -264,7 +310,8 @@ impl Editor {
             CropEdge::Left => ((x0 + delta).clamp(0, x1 - 1), x1),
             CropEdge::Right => (x0, (x1 + delta).clamp(x0 + 1, full)),
         };
-        self.set_crop(a as u32, b as u32);
+        // Key presses in a row are one undo step, like a drag; any other edit ends it.
+        self.set_crop_gesture(a as u32, b as u32);
     }
 
     pub fn set_crop_focus(&mut self, e: CropEdge) {
@@ -289,10 +336,6 @@ impl Editor {
         }
         self.set_crop(x0, x1);
         Some((x0, x1))
-    }
-
-    pub fn restore_mark(&mut self, m: EditMark) {
-        self.apply(|e| e.restore(&m));
     }
 
     pub fn jump_to(&mut self, row: u32) {
@@ -350,11 +393,11 @@ impl Editor {
             if i.consume_key(cmd, Key::Z) {
                 self.undo();
             }
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, Key::S) {
+                action = Action::Export;
+            }
             if i.consume_key(cmd, Key::S) {
                 action = Action::Save;
-            }
-            if i.consume_key(cmd, Key::E) {
-                action = Action::Export;
             }
             if i.consume_key(cmd, Key::Num0) {
                 self.fit_width();
@@ -455,7 +498,8 @@ impl Editor {
 
         self.canvas_w_px = canvas.width() * ppp;
         if self.fit_pending && self.shown_width() > 0 {
-            self.zoom = (canvas.width() * ppp / self.shown_width() as f32).clamp(MIN_ZOOM, MAX_ZOOM);
+            let room = (canvas.width() - 2.0 * PAGE_INSET).max(canvas.width() * 0.5);
+            self.zoom = (room * ppp / self.shown_width() as f32).clamp(MIN_ZOOM, MAX_ZOOM);
             self.fit_pending = false;
         }
         let s = self.zoom / ppp; // points per image px
@@ -525,7 +569,7 @@ impl Editor {
 
         // ---- paint the canvas
         let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, 0.0, checker_bg(ui));
+        painter.rect_filled(canvas, 0.0, CANVAS_BG);
         let level = level_for(self.zoom);
         let view = ViewXf {
             origin: canvas.min,
@@ -628,41 +672,33 @@ impl Editor {
         let (img_l, img_r) = (self.x_screen(canvas, s, 0.0), self.x_screen(canvas, s, full as f64));
         let y_top = self.y_screen(canvas, s, 0.0).max(canvas.top());
         let y_bot = self.y_screen(canvas, s, self.height() as f64).min(canvas.bottom());
-        let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 150);
+        let dim = Color32::from_rgba_unmultiplied(20, 24, 32, 140);
         if sx0 > img_l {
             painter.rect_filled(Rect::from_min_max(pos2(img_l, y_top), pos2(sx0, y_bot)), 0.0, dim);
         }
         if img_r > sx1 {
             painter.rect_filled(Rect::from_min_max(pos2(sx1, y_top), pos2(img_r, y_bot)), 0.0, dim);
         }
-        let yellow = Color32::from_rgb(255, 200, 0);
+        let mid = canvas.center().y;
         for (x, edge) in [(sx0, CropEdge::Left), (sx1, CropEdge::Right)] {
-            let w = if edge == self.crop_focus { 3.0 } else { 2.0 };
-            painter.line_segment([pos2(x, canvas.top()), pos2(x, canvas.bottom())], Stroke::new(w, yellow));
-            // Grip in the middle of the edge.
-            let mid = canvas.center().y;
-            painter.rect_filled(Rect::from_center_size(pos2(x, mid), Vec2::new(8.0, 36.0)), 3.0, yellow);
+            let focused = edge == self.crop_focus;
+            painter.line_segment([pos2(x, canvas.top()), pos2(x, canvas.bottom())], Stroke::new(if focused { 3.0 } else { 2.0 }, YELLOW));
+            // Grip in the middle of the edge, outlined so it reads on any page.
+            let grip = Rect::from_center_size(pos2(x, mid), Vec2::new(8.0, 40.0));
+            painter.rect_filled(grip.expand(2.0), 6.0, Color32::WHITE);
+            painter.rect_filled(grip, 4.0, YELLOW);
+            // How much this edge cuts, next to the grip.
+            let (text, pos, align) = match edge {
+                CropEdge::Left => (format!("{} px", fmt_int(x0 as u64)), pos2(x + 12.0, mid + 28.0), Align2::LEFT_TOP),
+                CropEdge::Right => (format!("{} px", fmt_int((full - x1) as u64)), pos2(x - 12.0, mid + 28.0), Align2::RIGHT_TOP),
+            };
+            let ink = Color32::from_rgb(0x3d, 0x2f, 0x00);
+            if focused {
+                pill(painter, pos, align, text, ink, YELLOW, None);
+            } else {
+                pill(painter, pos, align, text, ink, Color32::WHITE, Some(YELLOW));
+            }
         }
-        // Labels.
-        let font = FontId::proportional(13.0);
-        let bg = Color32::from_rgba_unmultiplied(20, 20, 20, 210);
-        let label = |pos: Pos2, align: Align2, text: String, focused: bool| {
-            let galley = painter.layout_no_wrap(text, font.clone(), if focused { yellow } else { Color32::WHITE });
-            let r = align.anchor_size(pos, galley.size()).expand(4.0);
-            painter.rect_filled(r, 4.0, bg);
-            painter.galley(r.min + Vec2::splat(4.0), galley, Color32::WHITE);
-        };
-        let y = canvas.top() + 34.0;
-        label(pos2(sx0 + 6.0, y), Align2::LEFT_TOP, format!("왼쪽 {} px 자름", fmt_int(x0 as u64)), self.crop_focus == CropEdge::Left);
-        label(pos2(sx1 - 6.0, y), Align2::RIGHT_TOP, format!("오른쪽 {} px 자름", fmt_int((full - x1) as u64)), self.crop_focus == CropEdge::Right);
-        label(pos2((sx0 + sx1) / 2.0, y + 26.0), Align2::CENTER_TOP, format!("남는 폭 {} px", fmt_int((x1 - x0) as u64)), false);
-        // Banner.
-        label(
-            pos2(canvas.center().x, canvas.top() + 6.0),
-            Align2::CENTER_TOP,
-            "양옆 자르기 — 노란 선을 끌거나, 남길 폭을 드래그하세요 · ←→ 선택한 선 1px (Shift 10, Ctrl 100) · Tab 선 바꾸기 · Enter 완료".into(),
-            false,
-        );
     }
 
     fn y_screen(&self, canvas: Rect, s: f32, row: f64) -> f32 {
@@ -693,11 +729,11 @@ impl Editor {
         let heights = self.doc.source_heights();
         // Edit points: where rows were cut out.
         for m in self.doc.edl.marks(&heights) {
-            if let EditMark::Cut { at, .. } = m {
+            if let EditMark::Cut { at, len, .. } = m {
                 let y = self.y_screen(canvas, s, at as f64);
                 if y >= canvas.top() - 2.0 && y <= canvas.bottom() + 2.0 {
-                    painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, Color32::from_rgb(220, 40, 200)));
-                    painter.text(pos2(canvas.left() + 4.0, y - 2.0), Align2::LEFT_BOTTOM, "✂", FontId::proportional(13.0), Color32::from_rgb(220, 40, 200));
+                    painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(2.0, MAGENTA));
+                    pill(painter, pos2(canvas.left() + 12.0, y), Align2::LEFT_CENTER, format!("{} px 잘라냄", fmt_int(len as u64)), Color32::WHITE, MAGENTA, None);
                 }
             }
         }
@@ -711,9 +747,8 @@ impl Editor {
                 if let Some(out) = self.doc.edl.output_row_of(0, seam) {
                     let y = self.y_screen(canvas, s, out as f64);
                     if y >= canvas.top() && y <= canvas.bottom() {
-                        let c = Color32::from_rgb(255, 140, 0);
-                        dashed_hline(painter, canvas.left(), canvas.right(), y, c);
-                        painter.text(pos2(canvas.right() - 4.0, y - 2.0), Align2::RIGHT_BOTTOM, "이음매 확인", FontId::proportional(12.0), c);
+                        dashed_hline(painter, canvas.left(), canvas.right(), y, ORANGE);
+                        pill(painter, pos2(canvas.right() - 12.0, y), Align2::RIGHT_CENTER, "이음매 확인".into(), Color32::WHITE, ORANGE, None);
                     }
                 }
             }
@@ -721,27 +756,28 @@ impl Editor {
         // Selection.
         if let Some((a, b)) = self.selection() {
             let r = Rect::from_x_y_ranges(canvas.x_range(), self.y_screen(canvas, s, a as f64)..=self.y_screen(canvas, s, b as f64));
-            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(60, 130, 255, 60));
-            painter.line_segment([r.left_top(), r.right_top()], Stroke::new(1.5, Color32::from_rgb(60, 130, 255)));
-            painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.5, Color32::from_rgb(60, 130, 255)));
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(10, 111, 194, 46));
+            painter.line_segment([r.left_top(), r.right_top()], Stroke::new(1.5, BLUE));
+            painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.5, BLUE));
         } else if let Some(p) = self.in_pt.or(self.out_pt) {
             let y = self.y_screen(canvas, s, p as f64);
-            painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, Color32::from_rgb(60, 130, 255)));
+            painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, BLUE));
         }
         // Playhead.
         let y = self.y_screen(canvas, s, self.playhead as f64);
-        painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.5, Color32::from_rgb(235, 50, 50)));
+        painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(2.0, RED));
         painter.add(egui::Shape::convex_polygon(
-            vec![pos2(canvas.left(), y - 6.0), pos2(canvas.left() + 9.0, y), pos2(canvas.left(), y + 6.0)],
-            Color32::from_rgb(235, 50, 50),
+            vec![pos2(canvas.left(), y - 6.0), pos2(canvas.left() + 8.0, y), pos2(canvas.left(), y + 6.0)],
+            RED,
             Stroke::NONE,
         ));
     }
 
     fn paint_ruler(&self, ui: &egui::Ui, ruler: Rect, s: f32) {
         let painter = ui.painter_at(ruler);
-        painter.rect_filled(ruler, 0.0, if ui.visuals().dark_mode { Color32::from_gray(32) } else { Color32::from_gray(236) });
-        let text = ui.visuals().weak_text_color();
+        painter.rect_filled(ruler, 0.0, Color32::WHITE);
+        painter.line_segment([ruler.right_top(), ruler.right_bottom()], Stroke::new(1.0, CANVAS_BG));
+        let text = WEAK;
         let mut step = 1u64;
         for m in [1u64, 2, 5].iter().cycle().scan(1u64, |base, &m| {
             let v = *base * m;
@@ -765,7 +801,7 @@ impl Editor {
         while r <= end {
             let y = ruler.top() + ((r as f64 - self.scroll_y) * s as f64) as f32;
             painter.line_segment([pos2(ruler.right() - 8.0, y), pos2(ruler.right(), y)], Stroke::new(1.0, text));
-            painter.text(pos2(ruler.right() - 10.0, y), Align2::RIGHT_CENTER, fmt_int(r), FontId::monospace(11.0), text);
+            painter.text(pos2(ruler.right() - 12.0, y), Align2::RIGHT_CENTER, fmt_int(r), FontId::monospace(11.0), text);
             r += step;
         }
         // Minor ticks.
@@ -787,7 +823,7 @@ impl Editor {
         let sy = (rect.height() as f64 / h) as f32;
         let sx = (rect.width() as f64 / w) as f32;
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        painter.rect_filled(rect, 0.0, Color32::WHITE);
         let xf = ViewXf {
             origin: rect.min,
             sx,
@@ -802,10 +838,10 @@ impl Editor {
         let y0 = rect.top() + (self.scroll_y.max(0.0) * sy as f64) as f32;
         let y1 = rect.top() + ((self.scroll_y + self.canvas_rows).min(h) * sy as f64) as f32;
         let vr = Rect::from_x_y_ranges(rect.x_range(), y0..=y1.max(y0 + 2.0));
-        painter.rect_filled(vr, 0.0, Color32::from_rgba_unmultiplied(60, 130, 255, 40));
-        painter.rect_stroke(vr, 0.0, Stroke::new(1.0, Color32::from_rgb(60, 130, 255)), egui::StrokeKind::Inside);
+        painter.rect_filled(vr, 0.0, Color32::from_rgba_unmultiplied(10, 111, 194, 36));
+        painter.rect_stroke(vr, 0.0, Stroke::new(1.0, BLUE), egui::StrokeKind::Inside);
         let py = rect.top() + (self.playhead as f64 * sy as f64) as f32;
-        painter.line_segment([pos2(rect.left(), py), pos2(rect.right(), py)], Stroke::new(1.0, Color32::from_rgb(235, 50, 50)));
+        painter.line_segment([pos2(rect.left(), py), pos2(rect.right(), py)], Stroke::new(1.0, RED));
         let resp = ui.interact(rect, ui.scope_id().with("minimap"), Sense::click_and_drag());
         if resp.clicked() || resp.dragged() {
             if let Some(p) = resp.interact_pointer_pos() {
@@ -817,26 +853,25 @@ impl Editor {
         let _ = canvas;
     }
 
-    pub fn status_text(&self) -> String {
-        let mut parts = vec![format!("결과 {} × {} px", fmt_int(self.width() as u64), fmt_int(self.height() as u64))];
+    /// The status bar: size, cursor (with its source row), playhead, and the kept width while
+    /// a side crop is set.
+    pub fn footer_parts(&self) -> Vec<String> {
+        let mut parts = vec![format!("{} × {} px", fmt_int(self.width() as u64), fmt_int(self.height() as u64))];
         if let Some(r) = self.hover_row {
             let src = match self.doc.edl.source_row_at(r) {
-                Some((s, row)) if self.doc.stores.len() > 1 => format!("원본 #{} {}행", s + 1, fmt_int(row as u64)),
-                Some((_, row)) => format!("원본 {}행", fmt_int(row as u64)),
-                None => "공백".into(),
+                Some((s, row)) if self.doc.stores.len() > 1 => format!(" · 원본 #{} {}행", s + 1, fmt_int(row as u64)),
+                Some((_, row)) if row != r => format!(" · 원본 {}행", fmt_int(row as u64)),
+                Some(_) => String::new(),
+                None => " · 공백".into(),
             };
-            parts.push(format!("커서 {}행 → {src}", fmt_int(r as u64)));
+            parts.push(format!("커서 {}행{src}", fmt_int(r as u64)));
         }
         parts.push(format!("재생헤드 {}", fmt_int(self.playhead as u64)));
-        if let Some((a, b)) = self.selection() {
-            parts.push(format!("선택 {}–{} ({} px)", fmt_int(a as u64), fmt_int(b as u64), fmt_int((b - a) as u64)));
+        if self.doc.edl.crop_x.is_some() || self.crop_mode {
+            let (x0, x1) = self.crop_bounds();
+            parts.push(format!("남는 폭 {} px", fmt_int((x1 - x0) as u64)));
         }
-        if let Some((x0, x1)) = self.doc.edl.crop_x {
-            let full = self.full_width();
-            parts.push(format!("양옆 자름: 왼쪽 {} · 오른쪽 {} px", fmt_int(x0 as u64), fmt_int(full.saturating_sub(x1) as u64)));
-        }
-        parts.push(format!("배율 {}", fmt_zoom(self.zoom)));
-        parts.join("   ·   ")
+        parts
     }
 }
 
@@ -958,8 +993,16 @@ fn draw_tile_part(painter: &egui::Painter, ctx: &egui::Context, tiles: &mut Tile
     painter.rect_filled(screen, 0.0, Color32::from_gray(90));
 }
 
-fn checker_bg(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode { Color32::from_gray(38) } else { Color32::from_gray(205) }
+/// A small rounded label on the canvas.
+fn pill(painter: &egui::Painter, pos: Pos2, align: Align2, text: String, fg: Color32, bg: Color32, border: Option<Color32>) -> Rect {
+    let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), fg);
+    let r = align.anchor_size(pos, galley.size() + Vec2::new(12.0, 4.0));
+    painter.rect_filled(r, 4.0, bg);
+    if let Some(b) = border {
+        painter.rect_stroke(r, 4.0, Stroke::new(1.0, b), egui::StrokeKind::Inside);
+    }
+    painter.galley(r.min + Vec2::new(6.0, 2.0), galley, fg);
+    r
 }
 
 fn dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, c: Color32) {
@@ -982,15 +1025,12 @@ pub fn fmt_int(v: u64) -> String {
     out
 }
 
-pub fn fmt_zoom(z: f32) -> String {
-    let p = z * 100.0;
-    if p >= 10.0 { format!("{:.0}%", p) } else { format!("{:.1}%", p) }
-}
-
-pub fn mark_label(m: &EditMark) -> String {
-    match *m {
-        EditMark::Cut { at, len, .. } => format!("✂ 잘라냄  {}행  ({} px)", fmt_int(at as u64), fmt_int(len as u64)),
-        EditMark::Blank { at, height, .. } => format!("▭ 공백  {}행  ({} px)", fmt_int(at as u64), fmt_int(height as u64)),
+/// History label for a side crop.
+fn crop_label(x0: u32, x1: u32, full: u32) -> String {
+    if x0 == 0 && x1 >= full {
+        "양옆 자르기 없앰".into()
+    } else {
+        format!("양옆 자름 · 왼쪽 {} · 오른쪽 {} px", fmt_int(x0 as u64), fmt_int(full.saturating_sub(x1) as u64))
     }
 }
 
@@ -1050,6 +1090,31 @@ mod tests {
         assert_eq!(ed.width(), 68);
         ed.set_crop(0, 100);
         assert_eq!(ed.doc.edl.crop_x, None);
+    }
+
+    #[test]
+    fn history_has_labels_and_jumps_several_steps() {
+        let img = image::RgbaImage::from_pixel(100, 5000, image::Rgba([1, 2, 3, 255]));
+        let store = std::sync::Arc::new(crate::store::RowStore::from_rgba(&img).unwrap());
+        let doc = Document::new(vec![store], vec![crate::project::Source { name: "t".into(), notes: vec![] }]);
+        let mut ed = Editor::new(doc);
+        ed.in_pt = Some(100);
+        ed.out_pt = Some(740);
+        ed.cut_selection();
+        ed.playhead = 1000;
+        ed.blank_height = 48;
+        ed.insert_blank();
+        ed.set_crop_gesture(10, 100);
+        ed.set_crop_gesture(12, 90);
+        ed.end_crop_gesture();
+        assert_eq!(ed.undo_labels(), vec!["양옆 자름 · 왼쪽 12 · 오른쪽 10 px", "48 px 공백 · 1,000행", "640 px 잘라냄 · 100행"]);
+        ed.undo_steps(2);
+        assert_eq!(ed.undo_labels(), vec!["640 px 잘라냄 · 100행"]);
+        assert_eq!(ed.redo_labels(), vec!["48 px 공백 · 1,000행", "양옆 자름 · 왼쪽 12 · 오른쪽 10 px"]);
+        assert_eq!(ed.height(), 5000 - 640);
+        ed.redo_steps(2);
+        assert_eq!(ed.crop_bounds(), (12, 90));
+        assert!(!ed.can_redo());
     }
 
     #[test]
