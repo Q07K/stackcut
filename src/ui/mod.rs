@@ -1,5 +1,4 @@
-//! Desktop app: a capture stage that hands its result to the editor, and an editor that
-//! also opens existing images and saved projects.
+//! Desktop app: open images (joined top to bottom) or a saved project, edit, and export.
 
 mod editor;
 mod tiles;
@@ -12,14 +11,13 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Margin, RichText};
 
-use crate::capture::{self, CaptureOptions};
 use crate::export::{self, ExportOptions, ExportReport, Format};
-use crate::project::{self, Document, Source};
+use crate::project::Document;
 use editor::{Action, CropEdge, Editor, fmt_int};
 use tiles::TileCache;
 use widgets::{BG, BLUE, BLUE_BG, BLUE_INK, BORDER, DIVIDER, INK, Kind, RED, TEXT, WARN_INK, WEAK, YELLOW, YELLOW_BG, YELLOW_INK};
 
-pub const APP_TITLE: &str = "스크롤 캡처";
+pub const APP_TITLE: &str = "이미지 이어붙이기";
 
 pub fn run(initial: Vec<PathBuf>) -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -102,15 +100,8 @@ enum Mode {
     Editor(Box<Editor>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HomeTab {
-    Capture,
-    Edit,
-}
-
 enum JobResult {
     Opened(Document),
-    Captured(Document, PathBuf, Vec<String>),
     Exported(ExportReport),
     Saved(PathBuf, bool),
     /// A short title and the details (often the system's own words).
@@ -122,13 +113,11 @@ struct Job {
     status: Arc<Mutex<(f32, String)>>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<JobResult>,
-    restore_window: bool,
 }
 
 struct Settings {
+    /// Where save and export dialogs start when the document has no folder yet.
     out_dir: PathBuf,
-    start_delay_ms: u32,
-    scroll_to_top: bool,
 }
 
 /// A note at the bottom of the window: a title, detail lines (warnings in orange), and 확인.
@@ -162,13 +151,11 @@ pub struct App {
     mode: Mode,
     /// Width the editor toolbar's one row needs (the window is kept at least this wide).
     bar_w: f32,
-    home_tab: HomeTab,
     tiles: TileCache,
     job: Option<Job>,
     settings: Settings,
     toast: Option<Toast>,
     confirm_discard: Option<Box<dyn FnOnce(&mut App) + Send>>,
-    pending_capture: bool,
     show_keys: bool,
     /// Keyboard focus is dropped until this pass (see the crop-mode Tab handling).
     drop_focus_until: u64,
@@ -179,7 +166,6 @@ pub struct App {
 #[derive(Default)]
 struct BarOut {
     go_home: bool,
-    capture: bool,
     save: bool,
     export: bool,
     crop_msg: Option<Toast>,
@@ -190,14 +176,12 @@ impl App {
         let pictures = std::env::var("USERPROFILE").map(|p| PathBuf::from(p).join("Pictures")).unwrap_or_else(|_| PathBuf::from("."));
         Self {
             mode: Mode::Home,
-            home_tab: HomeTab::Capture,
             tiles: TileCache::default(),
             job: None,
-            settings: Settings { out_dir: pictures.join("스크롤 캡처"), start_delay_ms: 600, scroll_to_top: true },
+            settings: Settings { out_dir: pictures },
             toast: None,
             confirm_discard: None,
             bar_w: 0.0,
-            pending_capture: false,
             show_keys: false,
             drop_focus_until: 0,
             last_title: String::new(),
@@ -217,7 +201,7 @@ impl App {
         }
     }
 
-    fn start_job(&mut self, title: &str, restore_window: bool, work: impl FnOnce(&Mutex<(f32, String)>, &AtomicBool) -> JobResult + Send + 'static) {
+    fn start_job(&mut self, title: &str, work: impl FnOnce(&Mutex<(f32, String)>, &AtomicBool) -> JobResult + Send + 'static) {
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new((0.0, String::new())));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -227,11 +211,11 @@ impl App {
                 .unwrap_or_else(|_| JobResult::Failed("내부 오류가 발생했습니다".into(), String::new()));
             let _ = tx.send(r);
         });
-        self.job = Some(Job { title: title.into(), status, cancel, rx, restore_window });
+        self.job = Some(Job { title: title.into(), status, cancel, rx });
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
-        self.start_job("여는 중", false, move |st, _| {
+        self.start_job("여는 중", move |st, _| {
             st.lock().unwrap().1 = format!("{}개 파일", paths.len());
             match Document::open(&paths) {
                 Ok(d) => JobResult::Opened(d),
@@ -258,55 +242,6 @@ impl App {
         }
     }
 
-    fn start_capture(&mut self, ctx: &egui::Context) {
-        let out_dir = self.settings.out_dir.clone();
-        let opts = CaptureOptions { start_delay_ms: self.settings.start_delay_ms, scroll_to_top: self.settings.scroll_to_top, ..Default::default() };
-        // Get out of the way: the capture reads the screen, so our window must not cover Chrome.
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        self.start_job("캡처 중", true, move |st, cancel| {
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            let set = |p: f32, t: String| *st.lock().unwrap() = (p, t);
-            set(0.0, "Chrome 창을 찾는 중".into());
-            let target = match capture::find_browser_window() {
-                Ok(t) => t,
-                Err(e) => return JobResult::Failed("Chrome 창을 찾지 못했습니다".into(), format!("{e:#}")),
-            };
-            let progress = |p: capture::Progress| match p {
-                capture::Progress::Started { title, .. } => set(0.0, format!("캡처 시작: {title}")),
-                capture::Progress::Frame { index } => set(0.0, format!("{}장 캡처함 · Esc로 중단", index + 1)),
-                capture::Progress::Finished { frames, .. } => set(0.5, format!("{frames}장 캡처 완료, 이어 붙이는 중")),
-            };
-            let result = match capture::capture_scrolling(&target, &opts, &progress, cancel) {
-                Ok(r) => r,
-                Err(e) => return JobResult::Failed("캡처하지 못했습니다".into(), format!("{e:#}")),
-            };
-            let frames = result.joiner.frames();
-            if frames == 0 {
-                return JobResult::Failed("캡처된 화면이 없습니다".into(), String::new());
-            }
-            let mut notes = Vec::new();
-            if result.cancelled {
-                notes.push(format!("캡처를 중간에 멈췄습니다. 받은 {frames}장만 이어 붙였습니다."));
-            }
-            if result.too_tall {
-                notes.push("페이지가 너무 길어서 1,000,000 px에서 멈췄습니다.".into());
-            }
-            set(0.6, "이어 붙이는 중".into());
-            let (store, _) = match result.joiner.finish() {
-                Ok(v) => v,
-                Err(e) => return JobResult::Failed("이어 붙이지 못했습니다".into(), format!("{e:#}")),
-            };
-            let folder = out_dir.join(project::capture_folder_name());
-            set(0.8, format!("저장 중: {}", folder.display()));
-            let source = Source { name: result.target.title.clone(), notes: Vec::new() };
-            let mut doc = Document::new(vec![Arc::new(store)], vec![source]);
-            if let Err(e) = doc.save_project(&folder) {
-                return JobResult::Failed("프로젝트를 저장하지 못했습니다".into(), format!("{e:#}"));
-            }
-            JobResult::Captured(doc, folder, notes)
-        });
-    }
-
     fn save_project(&mut self) {
         let Mode::Editor(ed) = &self.mode else { return };
         let folder = match &ed.doc.folder {
@@ -322,7 +257,7 @@ impl App {
         };
         let mut doc = ed.doc.clone();
         let first = doc.folder.as_deref() != Some(folder.as_path());
-        self.start_job("저장 중", false, move |_, _| match doc.save_project(&folder) {
+        self.start_job("저장 중", move |_, _| match doc.save_project(&folder) {
             Ok(()) => JobResult::Saved(folder, first),
             Err(e) => JobResult::Failed("저장하지 못했습니다".into(), format!("{e:#}")),
         });
@@ -347,7 +282,7 @@ impl App {
         let stores = ed.doc.stores.clone();
         let edl = ed.doc.edl.clone();
         let opts = ExportOptions::default();
-        self.start_job("내보내는 중", false, move |st, cancel| {
+        self.start_job("내보내는 중", move |st, cancel| {
             let view = crate::edl::EditedView::new(&stores, &edl);
             let progress = |p: f32| *st.lock().unwrap() = (p, format!("{:.0}%", p * 100.0));
             match export::export(&view, Format::Png, &path, &opts, &progress, cancel) {
@@ -364,10 +299,6 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         };
-        if job.restore_window {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
         self.job = None;
         match result {
             JobResult::Opened(doc) => {
@@ -380,14 +311,6 @@ impl App {
                     }
                     self.toast = Some(t);
                 }
-            }
-            JobResult::Captured(doc, folder, notes) => {
-                self.mode = Mode::Editor(Box::new(Editor::new(doc)));
-                let mut t = Toast::info("캡처를 저장했습니다").line(folder.display().to_string());
-                for n in notes {
-                    t = t.warn(n);
-                }
-                self.toast = Some(t);
             }
             JobResult::Saved(folder, first) => {
                 if let Mode::Editor(ed) = &mut self.mode {
@@ -413,7 +336,6 @@ impl App {
     }
 
     fn home_ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ui.painter().rect_filled(ui.max_rect(), 0.0, BG);
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -421,100 +343,16 @@ impl App {
                     ui.add_space(96.0);
                     ui.label(RichText::new(APP_TITLE).font(widgets::semibold(28.0)).color(INK));
                     ui.add_space(24.0);
-                    self.home_tabs(ui);
+                    ui.label(RichText::new("이미지를 위에서 아래로 이어 붙이고, 자르고, 공백을 넣어 한 장으로 내보냅니다").color(WEAK));
                     ui.add_space(24.0);
                     widgets::card(24).show(ui, |ui| {
                         ui.set_width(432.0);
-                        match self.home_tab {
-                            HomeTab::Capture => self.home_capture(ui, &ctx),
-                            HomeTab::Edit => self.home_edit(ui),
-                        }
+                        self.home_edit(ui);
                     });
                     ui.add_space(48.0);
                 });
             });
         });
-    }
-
-    /// 캡처 | 편집: the person mostly captures, so capture comes first and is the default.
-    fn home_tabs(&mut self, ui: &mut egui::Ui) {
-        let w = 2.0 * 96.0 + 2.0 + 8.0;
-        ui.allocate_ui(egui::vec2(w, 40.0), |ui| {
-            egui::Frame::new().fill(BORDER).corner_radius(8).inner_margin(Margin::same(4)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (tab, label) in [(HomeTab::Capture, "캡처"), (HomeTab::Edit, "편집")] {
-                        let on = self.home_tab == tab;
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(96.0, 32.0), egui::Sense::click());
-                        if on {
-                            ui.painter().rect_filled(rect.translate(egui::vec2(0.0, 1.0)), 6, Color32::from_black_alpha(16));
-                            ui.painter().rect_filled(rect, 6, Color32::WHITE);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, 6, Color32::from_white_alpha(90));
-                        }
-                        let font = if on { widgets::semibold(14.0) } else { widgets::regular(14.0) };
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, if on { INK } else { TEXT });
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.home_tab = tab;
-                        }
-                    }
-                });
-            });
-        });
-    }
-
-    fn home_capture(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::click());
-        let fill = if resp.hovered() { widgets::BLUE_DARK } else { BLUE };
-        ui.painter().rect_filled(rect, 8, fill);
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "▶  캡처 시작", widgets::semibold(16.0), Color32::WHITE);
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Chrome 창을 맨 위부터 끝까지 스크롤하며 찍습니다. Esc로 멈춥니다.").clicked() {
-            self.start_capture(ctx);
-        }
-        ui.add_space(20.0);
-        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            let top = ui.cursor().top();
-            ui.painter().hline(ui.max_rect().x_range(), top, egui::Stroke::new(1.0, DIVIDER));
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 48.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_height(48.0);
-                add(ui);
-            });
-        };
-        row(ui, &mut |ui| {
-            ui.label(RichText::new("맨 위에서 시작").color(INK));
-            ui.label(RichText::new("· Home 키").color(WEAK));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::switch(ui, &mut self.settings.scroll_to_top).on_hover_text("캡처 전에 Home 키로 페이지 맨 위로 이동합니다");
-            });
-        });
-        row(ui, &mut |ui| {
-            ui.label(RichText::new("시작 전 대기").color(INK));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let delay = &mut self.settings.start_delay_ms;
-                widgets::tray(ui, 128.0, |ui| {
-                    if widgets::icon_button(ui, "−", 28.0, *delay > 0).clicked() {
-                        *delay = delay.saturating_sub(100);
-                    }
-                    ui.add_sized([64.0, 28.0], egui::DragValue::new(delay).range(0..=10_000).speed(10.0).suffix(" ms"));
-                    if widgets::icon_button(ui, "+", 28.0, *delay < 10_000).clicked() {
-                        *delay = (*delay + 100).min(10_000);
-                    }
-                });
-            });
-        });
-        let mut change = false;
-        row(ui, &mut |ui| {
-            ui.label(RichText::new("저장 폴더").color(INK));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                change = widgets::button(ui, Kind::Ghost, "변경", 28.0, true).clicked();
-                let full = self.settings.out_dir.display().to_string();
-                ui.add(egui::Label::new(RichText::new(short_path(&self.settings.out_dir)).color(TEXT)).truncate()).on_hover_text(full);
-                ui.label(RichText::new("📁").color(WEAK));
-            });
-        });
-        if change && let Some(d) = rfd::FileDialog::new().set_directory(&self.settings.out_dir).pick_folder() {
-            self.settings.out_dir = d;
-        }
     }
 
     fn home_edit(&mut self, ui: &mut egui::Ui) {
@@ -523,8 +361,8 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             for (i, (glyph, label, tip)) in [
-                ("📄", "파일 열기", "PNG · JPEG · BMP · TIFF · WebP · GIF, 여러 장이면 위에서 아래로 이어 붙입니다. 창에 끌어다 놓아도 됩니다."),
-                ("📁", "폴더 열기", "저장해 둔 캡처 프로젝트 폴더를 엽니다"),
+                ("📄", "이미지 열기", "PNG · JPEG · BMP · TIFF · WebP · GIF, 여러 장이면 위에서 아래로 이어 붙입니다. 창에 끌어다 놓아도 됩니다."),
+                ("📁", "프로젝트 열기", "저장해 둔 프로젝트 폴더를 엽니다"),
             ]
             .into_iter()
             .enumerate()
@@ -577,12 +415,8 @@ impl App {
                 for p in ed.footer_parts() {
                     ui.label(RichText::new(p).size(12.0).color(TEXT));
                 }
-                // The state of the current edit.
-                if ed.crop_mode {
-                    let (x0, x1) = ed.crop_bounds();
-                    ui.label(RichText::new(format!("→ 남는 폭 {} px", fmt_int((x1 - x0) as u64))).size(12.0).color(WEAK))
-                        .on_hover_text(format!("원래 {} px", fmt_int(ed.full_width() as u64)));
-                } else if let Some((a, b)) = ed.selection() {
+                // The selection, with a button to drop it (the crop width is in the footer already).
+                if !ed.crop_mode && let Some((a, b)) = ed.selection() {
                     selection_chip(ui, ed, b - a);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -605,11 +439,6 @@ impl App {
 
         if let Some(t) = out.crop_msg.take() {
             self.toast = Some(t);
-        }
-        if out.capture {
-            self.guard_discard(|app| {
-                app.pending_capture = true;
-            });
         }
         if out.go_home {
             self.guard_discard(|app| app.mode = Mode::Home);
@@ -1005,9 +834,6 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) -> f32 {
             if widgets::button(ui, Kind::Secondary, "저장", 32.0, true).on_hover_text("저장 (Ctrl+S): 편집 목록만 저장하고 원본은 그대로 둡니다").clicked() {
                 out.save = true;
             }
-            if widgets::button(ui, Kind::Secondary, "새 캡처", 32.0, true).clicked() {
-                out.capture = true;
-            }
         }
         widgets::vsep(ui, 4.0);
         widgets::tray(ui, 120.0, |ui| {
@@ -1050,24 +876,10 @@ fn selection_chip(ui: &mut egui::Ui, ed: &mut Editor, rows: u32) {
     }
 }
 
-/// The last two parts of a path ("Pictures\스크롤 캡처").
-fn short_path(p: &Path) -> String {
-    let parts: Vec<_> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    match parts.len() {
-        0 => String::new(),
-        1 => parts[0].clone(),
-        n => format!("{}\\{}", parts[n - 2], parts[n - 1]),
-    }
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
-        if self.pending_capture && self.job.is_none() {
-            self.pending_capture = false;
-            self.start_capture(&ctx);
-        }
         // Files dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() && self.job.is_none() {

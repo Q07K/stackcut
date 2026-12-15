@@ -1,7 +1,7 @@
 //! The app's look: colours, buttons and small controls shared by the home screen, the editor
 //! and the dialogs. Light theme, 4 px grid, Pretendard.
 
-use egui::{Color32, CornerRadius, FontId, Margin, Response, Sense, Shadow, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Margin, Response, Sense, Shadow, Stroke, Ui, Vec2, vec2};
 
 pub const INK: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
 pub const TEXT: Color32 = Color32::from_rgb(0x50, 0x50, 0x50);
@@ -183,21 +183,6 @@ pub fn dialog_frame() -> egui::Frame {
         .corner_radius(12)
         .inner_margin(Margin::same(24))
         .shadow(Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(40) })
-}
-
-/// An on/off switch, 36 × 20.
-pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let t = ui.ctx().animate_bool(resp.id, *on);
-    let track = if *on { BLUE } else { Color32::from_rgb(0xc9, 0xce, 0xd5) };
-    ui.painter().rect_filled(rect, 10, track);
-    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
-    ui.painter().circle_filled(pos2(x, rect.center().y), 8.0, Color32::WHITE);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A coloured 8 × 8 dot that marks a kind of edit.

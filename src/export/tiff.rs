@@ -176,7 +176,7 @@ fn write_tiff_kind<W: Write + std::io::Seek, K: TiffKind>(
     dir.write_tag(Tag::PlanarConfiguration, 1u16)
         .map_err(tiff_err)?; // chunky
     dir.write_tag(Tag::ResolutionUnit, 2u16).map_err(tiff_err)?; // inch
-    dir.write_tag(Tag::Software, "scrollcap")
+    dir.write_tag(Tag::Software, "stackcut")
         .map_err(tiff_err)?;
     dir.write_tag(Tag::Predictor, 2u16).map_err(tiff_err)?; // horizontal differencing
     if layout == PixelLayout::Rgba {

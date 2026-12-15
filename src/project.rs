@@ -4,9 +4,9 @@
 //! Sources are never modified. A saved project is a folder:
 //!
 //! ```text
-//! 캡처_2026-12-15_143012/
+//! 내_프로젝트/
 //!   project.json      edit list, source list
-//!   source_0.png      captured (or imported) image, lossless
+//!   source_0.png      imported image, lossless
 //! ```
 
 use std::fs::File;
@@ -152,7 +152,7 @@ impl Document {
         }
         let pf = ProjectFile {
             version: 1,
-            app: format!("scrollcap {}", env!("CARGO_PKG_VERSION")),
+            app: format!("stackcut {}", env!("CARGO_PKG_VERSION")),
             sources: entries,
             edl: self.edl.clone(),
         };
@@ -256,26 +256,6 @@ fn load_png_streaming(path: &Path) -> Result<(RowStore, Vec<String>)> {
     }
     store.set_has_alpha(alpha);
     Ok((store, notes))
-}
-
-/// Default folder name for a new capture: 캡처_YYYY-MM-DD_HHMMSS (local time).
-pub fn capture_folder_name() -> String {
-    format!("캡처_{}", local_timestamp())
-}
-
-fn local_timestamp() -> String {
-    #[cfg(windows)]
-    {
-        use windows::Win32::System::SystemInformation::GetLocalTime;
-        // SAFETY: GetLocalTime only writes the returned struct.
-        let t = unsafe { GetLocalTime() };
-        format!("{:04}-{:02}-{:02}_{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
-    }
-    #[cfg(not(windows))]
-    {
-        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        format!("{s}")
-    }
 }
 
 #[cfg(test)]

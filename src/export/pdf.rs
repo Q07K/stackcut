@@ -175,7 +175,7 @@ fn write_pdf_to(
     )?;
 
     offsets[3] = out.pos;
-    out.write_all(b"3 0 obj\n<< /Producer (scrollcap) /Creator (scrollcap) >>\nendobj\n")?;
+    out.write_all(b"3 0 obj\n<< /Producer (stackcut) /Creator (stackcut) >>\nendobj\n")?;
 
     let mut scratch = vec![0u8; w as usize * 4];
     let row_len = w as usize * layout.bytes_per_pixel();

@@ -2,29 +2,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
-use scrollcap::export::{self, Compression, ExportOptions, Format};
-use scrollcap::project::{self, Document, Source};
+use stackcut::export::{self, Compression, ExportOptions, Format};
+use stackcut::project::Document;
 
 const HELP: &str = "\
-스크롤 캡처 (scrollcap)
+이미지 이어붙이기 (stackcut)
 
 사용법:
-  scrollcap [파일 또는 프로젝트 폴더...]     편집기 열기
-  scrollcap capture [-o 저장폴더]             Chrome 창을 스크롤 캡처 (마우스를 움직입니다)
-  scrollcap export <입력...> -f png|slices|tiff|pdf -o <경로> [--best] [--slice-rows N]
-  scrollcap --help
+  stackcut [이미지 또는 프로젝트 폴더...]     편집기 열기 (이미지 여러 장은 위에서 아래로 이어 붙임)
+  stackcut export <입력...> -f png|slices|tiff|pdf -o <경로> [--best] [--slice-rows N]
+  stackcut --help
 ";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = matches!(args.first().map(String::as_str), Some("capture" | "export" | "--help" | "-h" | "/?"));
+    let cli = matches!(args.first().map(String::as_str), Some("export" | "--help" | "-h" | "/?"));
     if !cli {
         let paths = args.into_iter().map(PathBuf::from).collect();
-        if let Err(e) = scrollcap::ui::run(paths) {
+        if let Err(e) = stackcut::ui::run(paths) {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -116,25 +114,6 @@ fn run_cli(args: &[String]) -> Result<()> {
             for f in &report.files {
                 println!("{}", f.display());
             }
-            Ok(())
-        }
-        "capture" => {
-            let rest = &args[1..];
-            let out_dir = flag_value(rest, &["-o", "--out"]).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-            let target = scrollcap::capture::find_browser_window()?;
-            eprintln!("대상: {} ({:?})", target.title, target.content_rect);
-            eprintln!("캡처 중에는 마우스를 움직이지 마세요. Esc로 멈춥니다.");
-            let progress = |p: scrollcap::capture::Progress| eprintln!("  {p:?}");
-            let result = scrollcap::capture::capture_scrolling(&target, &Default::default(), &progress, &never)?;
-            if result.joiner.frames() == 0 {
-                bail!("캡처된 화면이 없습니다");
-            }
-            let (store, j) = result.joiner.finish()?;
-            eprintln!("{}장, 결과 {}x{} px (고정 머리글 {} px, 바닥글 {} px, 오른쪽 {} px 제외)", j.frames, j.width, j.height, j.top_band, j.bottom_band, j.crop_right);
-            let folder = out_dir.join(project::capture_folder_name());
-            let mut doc = Document::new(vec![Arc::new(store)], vec![Source { name: result.target.title.clone(), notes: vec![] }]);
-            doc.save_project(&folder)?;
-            println!("{}", folder.display());
             Ok(())
         }
         _ => {
