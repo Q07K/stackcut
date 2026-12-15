@@ -150,7 +150,7 @@ impl Editor {
 
     fn apply(&mut self, label: String, f: impl FnOnce(&mut Edl)) {
         let old_x0 = self.shown_x().0;
-        self.crop_gesture = false;
+        self.end_crop_gesture();
         let before = self.doc.edl.clone();
         f(&mut self.doc.edl);
         if self.doc.edl != before {
@@ -178,7 +178,7 @@ impl Editor {
 
     pub fn undo(&mut self) {
         let old_x0 = self.shown_x().0;
-        self.crop_gesture = false;
+        self.end_crop_gesture();
         if let Some(prev) = self.undo.pop() {
             let edl = std::mem::replace(&mut self.doc.edl, prev.edl);
             self.redo.push(Step { edl, label: prev.label });
@@ -190,7 +190,7 @@ impl Editor {
 
     pub fn redo(&mut self) {
         let old_x0 = self.shown_x().0;
-        self.crop_gesture = false;
+        self.end_crop_gesture();
         if let Some(next) = self.redo.pop() {
             let edl = std::mem::replace(&mut self.doc.edl, next.edl);
             self.undo.push(Step { edl, label: next.label });
@@ -202,7 +202,9 @@ impl Editor {
 
     /// What each undo step would take back, newest first.
     pub fn undo_labels(&self) -> Vec<&str> {
-        self.undo.iter().rev().map(|s| s.label.as_str()).collect()
+        // A crop gesture that is back where it began has no step yet (see end_crop_gesture).
+        let skip = usize::from(self.crop_gesture && self.undo.last().map(|s| &s.edl) == Some(&self.doc.edl));
+        self.undo.iter().rev().skip(skip).map(|s| s.label.as_str()).collect()
     }
 
     /// What each redo step would do again, next first.
@@ -628,6 +630,8 @@ impl Editor {
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
         {
+            // A drag is its own undo step, apart from arrow-key nudges just before it.
+            self.end_crop_gesture();
             self.crop_drag = Some(match near(p.x) {
                 Some(e) => {
                     self.crop_focus = e;
@@ -1115,6 +1119,53 @@ mod tests {
         ed.redo_steps(2);
         assert_eq!(ed.crop_bounds(), (12, 90));
         assert!(!ed.can_redo());
+    }
+
+    #[test]
+    fn crop_nudges_in_a_row_are_one_step_and_other_edits_end_them() {
+        let img = image::RgbaImage::from_pixel(100, 2000, image::Rgba([1, 2, 3, 255]));
+        let store = std::sync::Arc::new(crate::store::RowStore::from_rgba(&img).unwrap());
+        let doc = Document::new(vec![store], vec![crate::project::Source { name: "t".into(), notes: vec![] }]);
+        let mut ed = Editor::new(doc);
+        ed.set_crop_mode(true);
+        ed.set_crop_focus(CropEdge::Left);
+
+        // nudge, nudge -> blank -> nudge: three steps, the blank's label untouched.
+        ed.nudge_crop(5);
+        ed.nudge_crop(5);
+        ed.playhead = 500;
+        ed.blank_height = 40;
+        ed.insert_blank();
+        ed.nudge_crop(3);
+        assert_eq!(ed.undo_labels(), vec!["양옆 자름 · 왼쪽 13 · 오른쪽 0 px", "40 px 공백 · 500행", "양옆 자름 · 왼쪽 10 · 오른쪽 0 px"]);
+
+        // undo, then nudge: the new nudge is its own step and undoes cleanly.
+        ed.undo();
+        assert_eq!(ed.crop_bounds(), (10, 100));
+        ed.nudge_crop(4);
+        assert_eq!(ed.undo_labels().len(), 3);
+        ed.undo();
+        assert_eq!(ed.crop_bounds(), (10, 100));
+        assert_eq!(ed.undo_labels(), vec!["40 px 공백 · 500행", "양옆 자름 · 왼쪽 10 · 오른쪽 0 px"]);
+
+        // Leaving crop mode ends the run: nudges before and after are two steps.
+        ed.nudge_crop(1);
+        ed.set_crop_mode(false);
+        ed.set_crop_mode(true);
+        ed.nudge_crop(1);
+        assert_eq!(ed.undo_labels().len(), 4);
+
+        // Nudges that come back to the start leave no step, and the history skips them.
+        ed.nudge_crop(2); // same run as the nudge just before: 11 -> 14 is one step
+        ed.set_crop_mode(false);
+        ed.set_crop_mode(true);
+        let before = ed.undo_labels().len();
+        ed.nudge_crop(7);
+        ed.nudge_crop(-7);
+        assert_eq!(ed.undo_labels().len(), before);
+        assert_eq!(before, 4);
+        ed.undo_steps(1);
+        assert_eq!(ed.crop_bounds(), (11, 100));
     }
 
     #[test]
