@@ -118,6 +118,29 @@ struct Job {
 struct Settings {
     /// Where save and export dialogs start when the document has no folder yet.
     out_dir: PathBuf,
+    /// Mouse-wheel scroll multiplier on the canvas, kept in the settings file.
+    wheel_speed: f32,
+}
+
+/// %APPDATA%\stackcut\settings.txt: `key=value` lines.
+fn settings_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("stackcut").join("settings.txt"))
+}
+
+fn load_wheel_speed() -> f32 {
+    let text = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix("wheel_speed="))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| (0.2..=10.0).contains(v))
+        .unwrap_or(1.0)
+}
+
+fn save_wheel_speed(v: f32) {
+    if let Some(p) = settings_file() {
+        let _ = p.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(p, format!("wheel_speed={v}\n"));
+    }
 }
 
 /// A note at the bottom of the window: a title, detail lines (warnings in orange), and 확인.
@@ -168,7 +191,6 @@ struct BarOut {
     go_home: bool,
     save: bool,
     export: bool,
-    crop_msg: Option<Toast>,
 }
 
 impl App {
@@ -178,7 +200,7 @@ impl App {
             mode: Mode::Home,
             tiles: TileCache::default(),
             job: None,
-            settings: Settings { out_dir: pictures },
+            settings: Settings { out_dir: pictures, wheel_speed: load_wheel_speed() },
             toast: None,
             confirm_discard: None,
             bar_w: 0.0,
@@ -389,7 +411,9 @@ impl App {
         let ctx = ui.ctx().clone();
         let Mode::Editor(ed) = &mut self.mode else { return };
         // Read before handle_keys, which consumes Tab.
-        if ed.crop_mode && ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+        // Tab in the left width field is let through, so egui moves focus to the right one.
+        let left_field = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(CROP_LEFT_FIELD)));
+        if ed.crop_mode && ctx.input(|i| i.key_pressed(egui::Key::Tab)) && (left_field.is_none() || ctx.memory(|m| m.focused()) != left_field) {
             self.drop_focus_until = ctx.cumulative_pass_nr() + 3;
         }
         let mut out = BarOut::default();
@@ -423,10 +447,22 @@ impl App {
                     if widgets::button(ui, Kind::Tool, "⌨  단축키 보기", 24.0, true).clicked() {
                         self.show_keys = !self.show_keys;
                     }
+                    widgets::vsep(ui, 0.0);
+                    widgets::toggle(ui, "그리드", &mut ed.show_grid, 24.0).on_hover_text("이미지 위에 격자를 그립니다");
+                    widgets::toggle(ui, "선", &mut ed.show_marks, 24.0).on_hover_text("잘라낸 자리의 선을 보입니다");
+                    widgets::vsep(ui, 0.0);
+                    let r = ui
+                        .add_sized([56.0, 24.0], egui::DragValue::new(&mut self.settings.wheel_speed).range(0.2..=10.0).speed(0.02).prefix("×").max_decimals(1))
+                        .on_hover_text("마우스 휠로 스크롤하는 속도 (기본 ×1)");
+                    if r.drag_stopped() || r.lost_focus() {
+                        save_wheel_speed(self.settings.wheel_speed);
+                    }
+                    ui.label(RichText::new("휠 속도").size(12.0).color(TEXT));
                 });
             });
         });
 
+        ed.wheel_speed = self.settings.wheel_speed;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ed.show_canvas(ui, &mut self.tiles);
         });
@@ -437,9 +473,6 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
 
-        if let Some(t) = out.crop_msg.take() {
-            self.toast = Some(t);
-        }
         if out.go_home {
             self.guard_discard(|app| app.mode = Mode::Home);
         }
@@ -565,10 +598,11 @@ const KEYS: &[(&str, &str)] = &[
     ("휠 · Ctrl+휠", "스크롤 · 확대/축소"),
     ("가운데·오른쪽 드래그", "화면 이동"),
     ("↑ ↓", "재생헤드 1px (Shift 10, Ctrl 100)"),
-    ("Delete", "구간 자르기"),
+    ("Ctrl+클릭", "재생헤드부터 클릭한 곳까지 선택"),
+    ("D", "구간 자르기"),
     ("Esc", "선택 취소"),
     ("B", "공백 넣기 (높이는 옆 칸, 색은 스포이드)"),
-    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter)"),
+    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter, 690 버튼)"),
     ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
     ("Ctrl+0 · Ctrl+1", "가로폭을 창에 맞춤 · 100%"),
     ("Ctrl+S", "저장"),
@@ -627,6 +661,9 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
     history_button(ui, ed, true);
     history_button(ui, ed, false);
     ui.add_space(4.0);
+    if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
+        ed.set_crop_mode(true);
+    }
     widgets::tray(ui, 252.0, |ui| {
         if widgets::button(ui, Kind::Tool, "위쪽 자르기", 28.0, true).on_hover_text("재생헤드 위쪽을 전부 잘라냅니다").clicked() {
             ed.trim_above();
@@ -635,7 +672,7 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.trim_below();
         }
         let has = ed.selection().is_some();
-        let tip = if has { "선택 구간 자르기 (Delete)" } else { "먼저 지울 구간을 드래그해서 선택하세요" };
+        let tip = if has { "선택 구간 자르기 (D)" } else { "먼저 지울 구간을 드래그해서 선택하세요" };
         if widgets::button_colored(ui, Kind::Tool, "구간 자르기", 28.0, has, Some(widgets::RED_DARK)).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
             ed.cut_selection();
         }
@@ -656,9 +693,6 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.insert_blank();
         }
     });
-    if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
-        ed.set_crop_mode(true);
-    }
     widgets::vsep(ui, 4.0);
 }
 
@@ -774,6 +808,19 @@ fn history_button(ui: &mut egui::Ui, ed: &mut Editor, undo: bool) {
     }
 }
 
+/// A typed or pasted width: "1,380", " 690 px" and "690" all read as numbers (a calculator
+/// copies with thousands separators).
+fn parse_px(text: &str) -> Option<f64> {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
+    digits.trim_end_matches("px").parse().ok()
+}
+
+/// Key under which the left crop width field keeps its widget id (see the Tab handling).
+const CROP_LEFT_FIELD: &str = "crop_left_field";
+
+/// Columns the 690 button cuts from each side.
+const SIDE_PRESET: u32 = 690;
+
 /// Side-crop mode: the mode chip and the two widths, in place of the edit buttons.
 fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
     egui::Frame::new().fill(YELLOW_BG).corner_radius(6).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
@@ -789,7 +836,11 @@ fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
     let (x0, x1) = ed.crop_bounds();
     ui.label("왼쪽");
     let mut left = x0;
-    let r = ui.add_sized([88.0, 32.0], egui::DragValue::new(&mut left).range(0..=x1 - 1).suffix(" px")).on_hover_text("왼쪽에서 자를 폭");
+    let r = ui.add_sized([88.0, 32.0], egui::DragValue::new(&mut left).range(0..=x1 - 1).suffix(" px").custom_parser(parse_px)).on_hover_text("왼쪽에서 자를 폭 · Tab 오른쪽 칸으로");
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(CROP_LEFT_FIELD), r.id));
+    if r.gained_focus() {
+        ed.set_crop_focus(CropEdge::Left);
+    }
     if r.changed() {
         ed.set_crop_focus(CropEdge::Left);
         ed.set_crop_gesture(left, x1);
@@ -799,13 +850,21 @@ fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
     }
     ui.label("오른쪽");
     let mut right = full - x1;
-    let r = ui.add_sized([88.0, 32.0], egui::DragValue::new(&mut right).range(0..=full - x0 - 1).suffix(" px")).on_hover_text("오른쪽에서 자를 폭");
+    let r = ui.add_sized([88.0, 32.0], egui::DragValue::new(&mut right).range(0..=full - x0 - 1).suffix(" px").custom_parser(parse_px)).on_hover_text("오른쪽에서 자를 폭");
+    if r.gained_focus() {
+        ed.set_crop_focus(CropEdge::Right);
+    }
     if r.changed() {
         ed.set_crop_focus(CropEdge::Right);
         ed.set_crop_gesture(x0, full - right);
     }
     if r.drag_stopped() || r.lost_focus() {
         ed.end_crop_gesture();
+    }
+    // The width this user always cuts from both sides, in one click.
+    let tip = format!("양옆을 {SIDE_PRESET} px씩 자릅니다");
+    if widgets::button(ui, Kind::Secondary, &SIDE_PRESET.to_string(), 32.0, full > 2 * SIDE_PRESET).on_hover_text(&tip).on_disabled_hover_text("이미지 폭이 너무 좁습니다").clicked() {
+        ed.set_crop(SIDE_PRESET, full - SIDE_PRESET);
     }
 }
 
@@ -820,12 +879,6 @@ fn bar_right(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) -> f32 {
             let full = ed.full_width();
             if widgets::button(ui, Kind::Secondary, "원래 폭", 32.0, ed.doc.edl.crop_x.is_some()).on_hover_text("좌우 여백 자르기를 없앱니다").clicked() {
                 ed.set_crop(0, full);
-            }
-            if widgets::button(ui, Kind::Tool, "여백 자동 찾기", 32.0, true).on_hover_text("양옆에 위아래 끝까지 같은 색인 여백이 있으면 그만큼 자릅니다").clicked() {
-                out.crop_msg = Some(match ed.auto_crop_margins() {
-                    Some((a, b)) => Toast::info("여백을 잘랐습니다").line(format!("왼쪽 {} px · 오른쪽 {} px", fmt_int(a as u64), fmt_int((full - b) as u64))),
-                    None => Toast::info("양옆에 한 가지 색으로 된 여백을 찾지 못했습니다"),
-                });
             }
         } else {
             if widgets::button(ui, Kind::Primary, "내보내기", 32.0, true).on_hover_text("내보내기 (Ctrl+Shift+S)").clicked() {
@@ -901,5 +954,18 @@ impl eframe::App for App {
             self.last_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_px;
+
+    #[test]
+    fn pasted_widths_parse() {
+        assert_eq!(parse_px("690"), Some(690.0));
+        assert_eq!(parse_px("1,380"), Some(1380.0));
+        assert_eq!(parse_px(" 690 px\n"), Some(690.0));
+        assert_eq!(parse_px("abc"), None);
     }
 }

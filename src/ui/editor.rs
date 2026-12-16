@@ -6,7 +6,7 @@
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2};
 
 use super::tiles::{MAX_LEVEL, TILE_COLS, TILE_ROWS, TileCache, TileKey};
-use crate::edl::{EditMark, EditedView, Edl, Segment, detect_side_margins};
+use crate::edl::{EditMark, Edl, Segment};
 use crate::project::Document;
 use crate::store::RowSource;
 
@@ -76,6 +76,12 @@ pub struct Editor {
     crop_focus: CropEdge,
     /// True while one drag or typed value is changing the crop, so it becomes one undo step.
     crop_gesture: bool,
+    /// Draw the lines where rows were cut out.
+    pub show_marks: bool,
+    /// Draw a grid over the image.
+    pub show_grid: bool,
+    /// Multiplier for mouse-wheel scrolling on the canvas.
+    pub wheel_speed: f32,
 }
 
 impl Editor {
@@ -103,6 +109,9 @@ impl Editor {
             crop_drag: None,
             crop_focus: CropEdge::Left,
             crop_gesture: false,
+            show_marks: true,
+            show_grid: false,
+            wheel_speed: 1.0,
         }
     }
 
@@ -139,6 +148,21 @@ impl Editor {
         let new_x0 = self.shown_x().0;
         self.scroll_x += old_x0 as f64 - new_x0 as f64;
         self.clamp_scroll();
+    }
+
+    /// Where a Ctrl+click or Ctrl+drag at `b` selects from: the end of the selection farther
+    /// from `b` (so the selection grows to `b`, or shrinks to it from inside), else the playhead.
+    pub fn range_anchor(&self, b: u32) -> u32 {
+        match self.selection() {
+            Some((a, e)) => {
+                if b.abs_diff(a) >= b.abs_diff(e) {
+                    a
+                } else {
+                    e
+                }
+            }
+            None => self.playhead,
+        }
     }
 
     pub fn selection(&self) -> Option<(u32, u32)> {
@@ -320,29 +344,7 @@ impl Editor {
         self.crop_focus = e;
     }
 
-    /// Finds plain margins at the left and right (columns of one colour on every sampled row)
-    /// and crops them. Returns the kept columns, or None when there are no margins.
-    pub fn auto_crop_margins(&mut self) -> Option<(u32, u32)> {
-        let mut edl = self.doc.edl.clone();
-        edl.crop_x = None;
-        let view = EditedView::new(&self.doc.stores, &edl);
-        let h = view.height();
-        if h == 0 {
-            return None;
-        }
-        let n = 512u32.min(h);
-        let rows = (0..n).map(|i| (i as u64 * (h - 1) as u64 / (n - 1).max(1) as u64) as u32);
-        let (x0, x1) = detect_side_margins(&view, rows)?;
-        if x1 <= x0 {
-            return None;
-        }
-        self.set_crop(x0, x1);
-        Some((x0, x1))
-    }
-
-/// Zooms to `z`, keeping the image point at `at` where it is on screen. `at` is a place on
-    /// the canvas as fractions of its width and height (None: the middle).
-/// The colour of the shown image at `row`, `col` (a column of what is shown, after the side crop).
+    /// The colour of the shown image at `row`, `col` (a column of what is shown, after the side crop).
     pub fn color_at(&self, row: u32, col: u32) -> Option<Color32> {
         let view = self.doc.view();
         if row >= view.height() || col >= view.width() {
@@ -354,6 +356,8 @@ impl Editor {
         Some(Color32::from_rgb(p[0], p[1], p[2]))
     }
 
+    /// Zooms to `z`, keeping the image point at `at` where it is on screen. `at` is a place on
+    /// the canvas as fractions of its width and height (None: the middle).
     pub fn set_zoom(&mut self, z: f32, at: Option<(f64, f64)>) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
         let (fx, fy) = at.unwrap_or((0.5, 0.5));
@@ -475,7 +479,7 @@ impl Editor {
                     self.out_pt = None;
                 }
             }
-            if (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) || i.key_pressed(Key::X)) && !i.modifiers.ctrl {
+            if (i.key_pressed(Key::D) || i.key_pressed(Key::Backspace) || i.key_pressed(Key::X)) && !i.modifiers.ctrl {
                 self.cut_selection();
             }
             if i.key_pressed(Key::B) && i.modifiers.is_none() {
@@ -529,8 +533,8 @@ impl Editor {
                 let at = pointer.map(|p| (((p.x - canvas.left()) / canvas.width()) as f64, ((p.y - canvas.top()) / canvas.height()) as f64));
                 self.set_zoom(self.zoom * zoom_delta, at);
             } else if scroll != Vec2::ZERO {
-                self.scroll_y -= (scroll.y / s) as f64;
-                self.scroll_x -= (scroll.x / s) as f64;
+                self.scroll_y -= (scroll.y * self.wheel_speed / s) as f64;
+                self.scroll_x -= (scroll.x * self.wheel_speed / s) as f64;
                 self.clamp_scroll();
             }
         }
@@ -568,9 +572,11 @@ impl Editor {
         } else if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let b = boundary(p.y, self.scroll_y);
-                self.drag_anchor = Some(b);
-                self.in_pt = Some(b);
-                self.out_pt = None;
+                // Ctrl+drag stretches the selection (or one from the playhead) instead of starting anew.
+                let a = if ui.input(|i| i.modifiers.command) { self.range_anchor(b) } else { b };
+                self.drag_anchor = Some(a);
+                self.in_pt = Some(a.min(b));
+                self.out_pt = (a != b).then_some(a.max(b));
                 self.playhead = b;
             }
         }
@@ -600,9 +606,17 @@ impl Editor {
         }
         if !self.crop_mode && !picked && resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
-                self.playhead = boundary(p.y, self.scroll_y);
-                self.in_pt = None;
-                self.out_pt = None;
+                let b = boundary(p.y, self.scroll_y);
+                if ui.input(|i| i.modifiers.command) {
+                    // Ctrl+click: select everything between the anchor and here.
+                    let a = self.range_anchor(b);
+                    self.in_pt = Some(a.min(b));
+                    self.out_pt = Some(a.max(b));
+                } else {
+                    self.playhead = b;
+                    self.in_pt = None;
+                    self.out_pt = None;
+                }
             }
         }
 
@@ -622,6 +636,9 @@ impl Editor {
         };
         paint_document(&painter, ui.ctx(), tiles, &self.doc, self.shown_x(), &view);
 
+        if self.show_grid {
+            self.paint_grid(&painter, canvas, s);
+        }
         self.paint_overlays(&painter, canvas, s);
         if self.crop_mode {
             self.paint_crop(&painter, canvas, s);
@@ -742,10 +759,35 @@ impl Editor {
         canvas.top() + ((row - self.scroll_y) * s as f64) as f32
     }
 
+    /// A grid over the shown image, from its top-left corner. The step is 1, 2 or 5 × 10ⁿ image
+    /// px, the smallest that leaves at least 48 points between lines.
+    fn paint_grid(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
+        let step = grid_step(s);
+        let (w, h) = (self.shown_width() as f64, self.height() as f64);
+        let x_of = |c: f64| canvas.left() + ((c - self.scroll_x) * s as f64) as f32;
+        let (left, right) = (x_of(0.0).max(canvas.left()), x_of(w).min(canvas.right()));
+        let (top, bottom) = (self.y_screen(canvas, s, 0.0).max(canvas.top()), self.y_screen(canvas, s, h).min(canvas.bottom()));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 160, 220, 110));
+        let first = |scroll: f64| (scroll.max(0.0) / step).floor() * step;
+        let mut c = first(self.scroll_x);
+        while c <= w && x_of(c) <= right {
+            painter.vline(painter.round_to_pixel_center(x_of(c)), top..=bottom, stroke);
+            c += step;
+        }
+        let mut r = first(self.scroll_y);
+        while r <= h && self.y_screen(canvas, s, r) <= bottom {
+            painter.hline(left..=right, painter.round_to_pixel_center(self.y_screen(canvas, s, r)), stroke);
+            r += step;
+        }
+    }
+
     fn paint_overlays(&self, painter: &egui::Painter, canvas: Rect, s: f32) {
         let heights = self.doc.source_heights();
         // Edit points: where rows were cut out.
-        for m in self.doc.edl.marks(&heights) {
+        for m in self.doc.edl.marks(&heights).into_iter().filter(|_| self.show_marks) {
             if let EditMark::Cut { at, len, .. } = m {
                 let y = self.y_screen(canvas, s, at as f64);
                 if y >= canvas.top() - 2.0 && y <= canvas.bottom() + 2.0 {
@@ -952,6 +994,19 @@ fn draw_tile_part(painter: &egui::Painter, ctx: &egui::Context, tiles: &mut Tile
 }
 
 /// A small rounded label on the canvas.
+/// The grid step in image px at `s` points per image px: 1, 2 or 5 × 10ⁿ, at least 48 points.
+fn grid_step(s: f32) -> f64 {
+    let mut base = 1.0;
+    loop {
+        for m in [1.0, 2.0, 5.0] {
+            if base * m * s as f64 >= 48.0 {
+                return base * m;
+            }
+        }
+        base *= 10.0;
+    }
+}
+
 fn pill(painter: &egui::Painter, pos: Pos2, align: Align2, text: String, fg: Color32, bg: Color32, border: Option<Color32>) -> Rect {
     let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), fg);
     let r = align.anchor_size(pos, galley.size() + Vec2::new(12.0, 4.0));
@@ -1041,7 +1096,33 @@ mod tests {
     }
 
     #[test]
-    fn side_crop_steps_undo_and_auto_margins() {
+    fn ctrl_click_anchor() {
+        let img = image::RgbaImage::from_pixel(10, 1000, image::Rgba([255, 255, 255, 255]));
+        let store = std::sync::Arc::new(crate::store::RowStore::from_rgba(&img).unwrap());
+        let doc = Document::new(vec![store], vec![crate::project::Source { name: "t".into(), notes: vec![] }]);
+        let mut ed = Editor::new(doc);
+        // No selection: from the playhead.
+        ed.playhead = 100;
+        assert_eq!(ed.range_anchor(400), 100);
+        // A selection grows toward the click, or shrinks to it from inside.
+        ed.in_pt = Some(200);
+        ed.out_pt = Some(300);
+        assert_eq!(ed.range_anchor(500), 200);
+        assert_eq!(ed.range_anchor(50), 300);
+        assert_eq!(ed.range_anchor(280), 200);
+    }
+
+    #[test]
+    fn grid_step_is_one_two_five() {
+        assert_eq!(grid_step(100.0), 1.0);
+        assert_eq!(grid_step(30.0), 2.0);
+        assert_eq!(grid_step(1.0), 50.0);
+        assert_eq!(grid_step(0.94), 100.0);
+        assert_eq!(grid_step(0.01), 5000.0);
+    }
+
+    #[test]
+    fn side_crop_steps_and_undo() {
         // 100 px wide: 12 white columns, content, 20 white columns; a full-width black footer.
         let img = image::RgbaImage::from_fn(100, 300, |x, y| {
             if y >= 295 { image::Rgba([0, 0, 0, 255]) } else if x < 12 || x >= 80 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([(x * 3) as u8, y as u8, 9, 255]) }
@@ -1072,7 +1153,7 @@ mod tests {
         ed.nudge_crop(-5);
         assert_eq!(ed.crop_bounds(), (0, 90));
 
-        assert_eq!(ed.auto_crop_margins(), Some((12, 80)));
+        ed.set_crop(12, 80);
         assert_eq!(ed.width(), 68);
         ed.set_crop(0, 100);
         assert_eq!(ed.doc.edl.crop_x, None);

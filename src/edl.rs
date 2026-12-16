@@ -355,61 +355,6 @@ impl<S: RowSource> RowSource for EditedView<'_, S> {
     }
 }
 
-/// Finds plain side margins: columns at the left and right that hold the page's edge colour
-/// (within a small tolerance) on nearly every sampled row. A few rows may break the margin
-/// (a full-width footer, a progress bar, a floating button): the narrowest margins of the
-/// most extreme 2% of rows are ignored. Returns the columns to keep `[x0, x1)`, or None when
-/// there is nothing to trim (or every sampled row is one flat colour).
-pub fn detect_side_margins(src: &dyn RowSource, rows: impl IntoIterator<Item = u32>) -> Option<(u32, u32)> {
-    const TOL: u8 = 6;
-    let w = src.width() as usize;
-    if w < 2 {
-        return None;
-    }
-    let close = |a: &[u8; 4], b: &[u8; 4]| (0..4).all(|c| a[c].abs_diff(b[c]) <= TOL);
-    let mut buf = vec![0u8; w * 4];
-    let mut samples: Vec<([u8; 4], [u8; 4], usize, usize)> = Vec::new();
-    for y in rows {
-        src.read_row(y, &mut buf);
-        let (px, _) = buf.as_chunks::<4>();
-        samples.push((px[0], px[w - 1], 0, 0));
-        let (cl, cr, _, _) = *samples.last().unwrap();
-        let l = px.iter().take_while(|p| close(p, &cl)).count();
-        let r = px.iter().rev().take_while(|p| close(p, &cr)).count();
-        let s = samples.last_mut().unwrap();
-        (s.2, s.3) = (l, r);
-    }
-    if samples.is_empty() {
-        return None;
-    }
-    // The edge colour of each side is the one most rows start with.
-    let most_common = |pick: fn(&([u8; 4], [u8; 4], usize, usize)) -> [u8; 4]| {
-        let mut best = (samples[0].0, 0usize);
-        for s in &samples {
-            let c = pick(s);
-            let n = samples.iter().filter(|t| close(&pick(t), &c)).count();
-            if n > best.1 {
-                best = (c, n);
-            }
-        }
-        best.0
-    };
-    let (el, er) = (most_common(|s| s.0), most_common(|s| s.1));
-    let skip = samples.len() / 50;
-    let margin = |runs: Vec<usize>| -> usize {
-        let mut runs = runs;
-        runs.sort_unstable();
-        runs[skip.min(runs.len() - 1)]
-    };
-    // Rows whose edge is another colour count as having no margin on that side.
-    let left = margin(samples.iter().map(|s| if close(&s.0, &el) { s.2 } else { 0 }).collect());
-    let right = margin(samples.iter().map(|s| if close(&s.1, &er) { s.3 } else { 0 }).collect());
-    if (left == 0 && right == 0) || left + right >= w {
-        return None;
-    }
-    Some((left as u32, (w - right) as u32))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,27 +370,6 @@ mod tests {
         e.set_crop(0, 50, 10);
         assert_eq!(e.crop_x, None);
         assert_eq!(e.crop_bounds(10), (0, 10));
-    }
-
-    #[test]
-    fn side_margins_found() {
-        let white = image::Rgba([255, 255, 255, 255]);
-        let img = image::RgbaImage::from_fn(100, 40, |x, y| {
-            if (10..85).contains(&x) && y % 3 == 0 && (x + y) % 7 == 0 { image::Rgba([0, 0, 0, 255]) } else { white }
-        });
-        // The content touches column 10 and column 84 somewhere.
-        let mut img = img;
-        img.put_pixel(10, 1, image::Rgba([1, 2, 3, 255]));
-        img.put_pixel(84, 2, image::Rgba([1, 2, 3, 255]));
-        assert_eq!(detect_side_margins(&img, 0..40), Some((10, 85)));
-        // A flat image has nothing to trim.
-        let flat = image::RgbaImage::from_pixel(20, 5, white);
-        assert_eq!(detect_side_margins(&flat, 0..5), None);
-        // Content to the edge: nothing to trim.
-        let mut edge = flat.clone();
-        edge.put_pixel(0, 2, image::Rgba([0, 0, 0, 255]));
-        edge.put_pixel(19, 3, image::Rgba([0, 0, 0, 255]));
-        assert_eq!(detect_side_margins(&edge, 0..5), None);
     }
 
     fn src(start: u32, len: u32) -> Segment {

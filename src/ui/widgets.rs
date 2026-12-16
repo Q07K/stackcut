@@ -199,3 +199,30 @@ pub fn right_buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         add(ui);
     });
 }
+
+/// A frameless on/off button with a check box in front: blue box with a tick when on.
+pub fn toggle(ui: &mut Ui, text: &str, on: &mut bool, height: f32) -> Response {
+    let font = regular(12.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let (pad, box_w, gap) = (8.0, 12.0, 6.0);
+    let size = vec2(pad + box_w + gap + galley.size().x + pad, height);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::CLICK);
+    if resp.clicked() {
+        *on = !*on;
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if resp.is_pointer_button_down_on() { BORDER } else if resp.hovered() { HOVER } else { Color32::TRANSPARENT };
+        p.rect_filled(rect, 6, fill);
+        let b = egui::Rect::from_center_size(egui::pos2(rect.left() + pad + box_w / 2.0, rect.center().y), Vec2::splat(box_w));
+        if *on {
+            p.rect_filled(b, 3, BLUE);
+            let at = |x: f32, y: f32| b.min + vec2(x, y) * (box_w / 12.0);
+            p.add(egui::Shape::line(vec![at(3.0, 6.2), at(5.2, 8.4), at(9.2, 3.8)], Stroke::new(1.6, Color32::WHITE)));
+        } else {
+            p.rect_stroke(b, 3, Stroke::new(1.0, FAINT), egui::StrokeKind::Inside);
+        }
+        p.galley(egui::pos2(b.right() + gap, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

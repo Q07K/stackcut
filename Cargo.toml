@@ -1,11 +1,11 @@
 [package]
 name = "stackcut"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard"] }
 egui = "0.38.0"
 flate2 = "1.1.11"
 image = { version = "0.25.10", features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
