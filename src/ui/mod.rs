@@ -448,7 +448,6 @@ impl App {
                         self.show_keys = !self.show_keys;
                     }
                     widgets::vsep(ui, 0.0);
-                    widgets::toggle(ui, "그리드", &mut ed.show_grid, 24.0).on_hover_text("이미지 위에 격자를 그립니다");
                     widgets::toggle(ui, "선", &mut ed.show_marks, 24.0).on_hover_text("잘라낸 자리의 선을 보입니다");
                     widgets::vsep(ui, 0.0);
                     let r = ui
@@ -598,7 +597,7 @@ const KEYS: &[(&str, &str)] = &[
     ("휠 · Ctrl+휠", "스크롤 · 확대/축소"),
     ("가운데·오른쪽 드래그", "화면 이동"),
     ("↑ ↓", "재생헤드 1px (Shift 10, Ctrl 100)"),
-    ("Ctrl+클릭", "재생헤드부터 클릭한 곳까지 선택"),
+    ("Shift+클릭", "재생헤드부터 클릭한 곳까지 선택"),
     ("D", "구간 자르기"),
     ("Esc", "선택 취소"),
     ("B", "공백 넣기 (높이는 옆 칸, 색은 스포이드)"),
@@ -661,9 +660,6 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
     history_button(ui, ed, true);
     history_button(ui, ed, false);
     ui.add_space(4.0);
-    if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
-        ed.set_crop_mode(true);
-    }
     widgets::tray(ui, 252.0, |ui| {
         if widgets::button(ui, Kind::Tool, "위쪽 자르기", 28.0, true).on_hover_text("재생헤드 위쪽을 전부 잘라냅니다").clicked() {
             ed.trim_above();
@@ -693,6 +689,9 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
             ed.insert_blank();
         }
     });
+    if widgets::button(ui, Kind::Tool, "좌우 여백", 32.0, true).on_hover_text("좌우 여백 자르기 (C): 양옆의 남는 부분을 잘라냅니다").clicked() {
+        ed.set_crop_mode(true);
+    }
     widgets::vsep(ui, 4.0);
 }
 
