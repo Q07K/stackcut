@@ -601,7 +601,7 @@ const KEYS: &[(&str, &str)] = &[
     ("D", "구간 자르기"),
     ("Esc", "선택 취소"),
     ("B", "공백 넣기 (높이는 옆 칸, 색은 스포이드)"),
-    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter, 690 버튼)"),
+    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter, 600 버튼)"),
     ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
     ("Ctrl+0 · Ctrl+1", "가로폭을 창에 맞춤 · 100%"),
     ("Ctrl+S", "저장"),
@@ -817,8 +817,8 @@ fn parse_px(text: &str) -> Option<f64> {
 /// Key under which the left crop width field keeps its widget id (see the Tab handling).
 const CROP_LEFT_FIELD: &str = "crop_left_field";
 
-/// Columns the 690 button cuts from each side.
-const SIDE_PRESET: u32 = 690;
+/// Columns the 600 button cuts from each side.
+const SIDE_PRESET: u32 = 600;
 
 /// Side-crop mode: the mode chip and the two widths, in place of the edit buttons.
 fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
