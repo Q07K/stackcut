@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -24,7 +25,7 @@ import java.util.concurrent.Executors
  */
 class StackView(context: Context) : View(context) {
     private var uris: List<Uri> = emptyList()
-    private var layout = StackLayout(IntArray(0), IntArray(0), TILE_ROWS)
+    @Volatile private var layout = StackLayout(IntArray(0), IntArray(0), TILE_ROWS)
 
     /** Scroll position in px: content x / y at the view's left / top edge. */
     var posX = 0
@@ -42,10 +43,24 @@ class StackView(context: Context) : View(context) {
         override fun sizeOf(key: Tile, value: Bitmap) = value.byteCount
     }
 
+    /** An open image: the decoder reads from [file], so both close together. */
+    private class Source(val decoder: BitmapRegionDecoder, val file: ParcelFileDescriptor) {
+        fun close() {
+            decoder.recycle()
+            runCatching { file.close() }
+        }
+    }
+
     // Touched only on the decode thread.
-    private val decoders = LinkedHashMap<Int, BitmapRegionDecoder>(8, 0.75f, true)
+    private val sources = LinkedHashMap<Int, Source>(8, 0.75f, true)
     private var worker: ExecutorService = Executors.newSingleThreadExecutor()
-    private val queued = HashSet<Tile>() // UI thread only
+
+    /** Tiles asked for and not yet decoded or dropped. Guarded by itself. */
+    private val requested = HashSet<Tile>()
+    /** Tiles waiting for the decode thread. Guarded by [requested]. */
+    private val waiting = ArrayList<Tile>()
+    /** True while a drain job is queued or running. Guarded by [requested]. */
+    private var draining = false
 
     /** Content rows worth decoding right now; read by the decode thread to skip stale work. */
     @Volatile private var wantFrom = 0
@@ -147,7 +162,7 @@ class StackView(context: Context) : View(context) {
         val top = posY - padTop
         val bottom = top + height
         wantFrom = top - height
-        wantTo = bottom + height
+        wantTo = bottom + 2 * height
 
         canvas.save()
         canvas.translate(-posX.toFloat(), -top.toFloat())
@@ -164,49 +179,82 @@ class StackView(context: Context) : View(context) {
             }
         }
         canvas.restore()
-        // Decode one screen ahead in each direction so scrolling rarely shows gray.
+        // Decode one screen above and two below, so scrolling rarely shows gray.
         for (tile in layout.tilesBetween(wantFrom, top) + layout.tilesBetween(bottom, wantTo)) {
             if (cache.get(tile) == null) request(tile)
         }
     }
 
     private fun request(tile: Tile) {
-        if (!queued.add(tile)) return
-        val uri = uris[tile.image]
-        val width = layout.imageWidth(tile.image)
-        val imageTop = layout.imageTop(tile.image)
-        worker.execute {
-            val wanted = imageTop + tile.bottom > wantFrom && imageTop + tile.top < wantTo
-            val bmp = if (wanted) runCatching { decode(tile, uri, width) }.getOrNull() else null
-            post {
-                queued.remove(tile)
-                if (bmp != null) {
-                    cache.put(tile, bmp)
+        synchronized(requested) {
+            if (!requested.add(tile)) return
+            waiting += tile
+            if (draining) return
+            draining = true
+        }
+        worker.execute { drain() }
+    }
+
+    /**
+     * Decode thread: takes everything waiting, drops what scrolled out of
+     * reach, and decodes the rest a band at a time (see [bands]).
+     */
+    private fun drain() {
+        while (true) {
+            val batch = synchronized(requested) {
+                if (waiting.isEmpty()) {
+                    draining = false
+                    return
+                }
+                ArrayList(waiting).also { waiting.clear() }
+            }
+            val geometry = layout // read once: replaced only on the UI thread
+            for (band in bands(batch) { MAX_BAND_PIXELS / maxOf(geometry.imageWidth(it), 1) }) {
+                val wanted = band.filter { t ->
+                    val y = geometry.imageTop(t.image)
+                    y + t.bottom > wantFrom && y + t.top < wantTo
+                }
+                val decoded = if (wanted.isEmpty()) emptyList() else runCatching { decodeBand(wanted, geometry) }.getOrDefault(emptyList())
+                post {
+                    synchronized(requested) { requested.removeAll(band.toSet()) }
+                    for ((t, bmp) in decoded) cache.put(t, bmp)
                     invalidate()
                 }
             }
         }
     }
 
-    /** Decode thread only. */
-    private fun decode(tile: Tile, uri: Uri, width: Int): Bitmap? {
-        val decoder = decoders[tile.image] ?: openDecoder(uri)?.also {
-            decoders[tile.image] = it
-            if (decoders.size > MAX_DECODERS) {
-                val eldest = decoders.entries.first()
-                eldest.value.recycle()
-                decoders.remove(eldest.key)
+    /** Decode thread only. Decodes the rows of [band] (touching tiles of one image) in one call. */
+    private fun decodeBand(band: List<Tile>, geometry: StackLayout): List<Pair<Tile, Bitmap>> {
+        val image = band.first().image
+        val width = geometry.imageWidth(image)
+        val source = sources[image] ?: open(uris[image])?.also {
+            sources[image] = it
+            if (sources.size > MAX_SOURCES) {
+                val eldest = sources.entries.first()
+                eldest.value.close()
+                sources.remove(eldest.key)
             }
-        } ?: return null
+        } ?: return emptyList()
+        val top = band.first().top
         val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-        return decoder.decodeRegion(Rect(0, tile.top, width, tile.bottom), opts)
+        val strip = source.decoder.decodeRegion(Rect(0, top, width, band.last().bottom), opts) ?: return emptyList()
+        if (band.size == 1) return listOf(band[0] to strip)
+        val out = band.map { t -> t to Bitmap.createBitmap(strip, 0, t.top - top, strip.width, t.bottom - t.top) }
+        strip.recycle()
+        return out
     }
 
+    /** Opens by file descriptor: the decoder then reads the file in place instead of copying it all into memory. */
     @Suppress("DEPRECATION")
-    private fun openDecoder(uri: Uri): BitmapRegionDecoder? =
-        context.contentResolver.openInputStream(uri)?.use {
-            if (Build.VERSION.SDK_INT >= 31) BitmapRegionDecoder.newInstance(it) else BitmapRegionDecoder.newInstance(it, false)
-        }
+    private fun open(uri: Uri): Source? {
+        val file = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+        return runCatching {
+            val decoder = if (Build.VERSION.SDK_INT >= 31) BitmapRegionDecoder.newInstance(file)
+            else BitmapRegionDecoder.newInstance(file.fileDescriptor, false)
+            Source(decoder!!, file)
+        }.onFailure { runCatching { file.close() } }.getOrNull()
+    }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
@@ -221,17 +269,23 @@ class StackView(context: Context) : View(context) {
             val old = worker
             closer.execute {
                 old.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)
-                decoders.values.forEach { it.recycle() }
-                decoders.clear()
+                sources.values.forEach { it.close() }
+                sources.clear()
             }
             closer.shutdown()
         }
         cache.evictAll()
-        queued.clear()
+        synchronized(requested) {
+            requested.clear()
+            waiting.clear()
+            draining = false
+        }
     }
 
     companion object {
         const val TILE_ROWS = 512
-        private const val MAX_DECODERS = 4
+        private const val MAX_SOURCES = 4
+        /** Largest strip decoded in one call: 8 M pixels, 32 MB at 4 bytes a pixel. */
+        private const val MAX_BAND_PIXELS = 8 * 1024 * 1024
     }
 }

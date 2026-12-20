@@ -31,6 +31,27 @@ class StackLayoutTest {
     }
 
     @Test
+    fun bandsJoinTouchingTilesOfOneImage() {
+        val tiles = setOf(Tile(0, 512, 1000), Tile(1, 0, 512), Tile(0, 0, 512), Tile(1, 1024, 1536))
+        assertEquals(
+            listOf(
+                listOf(Tile(0, 0, 512), Tile(0, 512, 1000)),
+                listOf(Tile(1, 0, 512)),
+                listOf(Tile(1, 1024, 1536)),
+            ),
+            bands(tiles) { 2000 },
+        )
+    }
+
+    @Test
+    fun bandsStopAtTheRowLimit() {
+        val tiles = (0 until 5).map { Tile(0, it * 512, it * 512 + 512) }
+        assertEquals(listOf(3, 2), bands(tiles) { 1536 }.map { it.size })
+        // A single tile taller than the limit still gets its own band.
+        assertEquals(listOf(1, 1, 1, 1, 1), bands(tiles) { 100 }.map { it.size })
+    }
+
+    @Test
     fun emptyFolder() {
         val empty = StackLayout(IntArray(0), IntArray(0), tileRows = 512)
         assertEquals(0, empty.height)
