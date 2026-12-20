@@ -8,8 +8,18 @@ import android.provider.DocumentsContract.Document
 /** A file or folder under the picked tree. */
 data class Entry(val name: String, val docId: String, val uri: Uri, val isDir: Boolean = false)
 
-/** An episode's title: its place among the work's images, counted from 1 (000.png is 1화). */
-fun episodeTitle(index: Int) = "${index + 1}화"
+/**
+ * Titles for a work's episodes, given their file names in order. A name with an
+ * underscore shows what follows the first one ("000_프롤로그.png" is 프롤로그) and
+ * is not counted; the others are 1화, 2화, … counted among themselves.
+ */
+fun episodeTitles(names: List<String>): List<String> {
+    var n = 0
+    return names.map { name ->
+        val title = name.substringBeforeLast('.').substringAfter('_', "")
+        if (title.isNotBlank()) title else "${++n}화"
+    }
+}
 
 /** Reads the folder the user picked through the system picker (SAF). */
 object Docs {

@@ -165,7 +165,7 @@ class ViewerActivity : Activity() {
         val i = index() + step
         val target = siblings.getOrNull(i) ?: return
         save()
-        startActivity(intent(this, tree, work, target, episodeTitle(i)))
+        startActivity(intent(this, tree, work, target, episodeTitles(siblings.map { it.name })[i]))
         finish()
         overridePendingTransition(0, 0)
     }

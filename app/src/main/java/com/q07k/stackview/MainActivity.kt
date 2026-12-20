@@ -130,7 +130,7 @@ class MainActivity : CoverMenuActivity() {
         val last = reading.last(s.folder.docId)?.let { id -> s.episodes.indexOfFirst { it.docId == id } } ?: -1
         return when {
             s.episodes.isNotEmpty() && done == s.episodes.size -> "${s.episodes.size}화 · 다 봄"
-            last >= 0 -> "${episodeTitle(last)} 읽는 중"
+            last >= 0 -> "${episodeTitles(s.episodes.map { it.name })[last]} 읽는 중"
             else -> "${s.episodes.size}화 · 새 작품"
         }
     }

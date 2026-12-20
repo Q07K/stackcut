@@ -21,6 +21,7 @@ class WorkActivity : CoverMenuActivity() {
     private lateinit var tree: Uri
     private lateinit var work: Entry
     private var episodes: List<Entry> = emptyList()
+    private var titles: List<String> = emptyList()
     private var newestFirst = false
     private lateinit var body: LinearLayout
     private lateinit var headerCover: ImageView
@@ -119,6 +120,7 @@ class WorkActivity : CoverMenuActivity() {
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
                 episodes = result.getOrDefault(emptyList())
+                titles = episodeTitles(episodes.map { it.name })
                 render()
             }
         }.start()
@@ -138,7 +140,7 @@ class WorkActivity : CoverMenuActivity() {
         val last = reading.last(work.docId)?.let { id -> episodes.indexOfFirst { it.docId == id } } ?: -1
         buttons.addView(pill("첫화 보기", primary = last < 0) { if (episodes.isNotEmpty()) open(0) }, lp(0, dp(48), 1f))
         if (last >= 0) {
-            buttons.addView(pill("${episodeTitle(last)} 이어 보기", primary = true) { open(last) }, lp(0, dp(48), 1f).apply { leftMargin = dp(10) })
+            buttons.addView(pill("${titles[last]} 이어 보기", primary = true) { open(last) }, lp(0, dp(48), 1f).apply { leftMargin = dp(10) })
         }
 
         body.removeAllViews()
@@ -148,7 +150,7 @@ class WorkActivity : CoverMenuActivity() {
             setPadding(dp(20), dp(18), dp(20), dp(10))
         }
         head.addView(label("전체 ${episodes.size}화", 15f, bold = true), lp(0, WRAP, 1f))
-        head.addView(chip(if (newestFirst) "최신순" else "1화부터") { newestFirst = !newestFirst; render() })
+        head.addView(chip(if (newestFirst) "최신순" else "첫화부터") { newestFirst = !newestFirst; render() })
         body.addView(head)
 
         val order = if (newestFirst) episodes.indices.reversed() else episodes.indices
@@ -157,7 +159,7 @@ class WorkActivity : CoverMenuActivity() {
 
     private fun row(i: Int): View {
         val ep = episodes[i]
-        val name = episodeTitle(i)
+        val name = titles[i]
         val f = reading.fraction(ep.docId)
         val finished = f >= Reading.DONE
         val row = LinearLayout(this).apply {
@@ -188,7 +190,7 @@ class WorkActivity : CoverMenuActivity() {
     }
 
     private fun open(i: Int) {
-        startActivity(ViewerActivity.intent(this, tree, work, episodes[i], episodeTitle(i)))
+        startActivity(ViewerActivity.intent(this, tree, work, episodes[i], titles[i]))
     }
 
     companion object {
