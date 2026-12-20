@@ -74,6 +74,11 @@ class StackView(context: Context) : View(context) {
             return true
         }
 
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            onTap()
+            return true
+        }
+
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             moveTo(posX + dx.toInt(), posY + dy.toInt())
             return true
@@ -106,6 +111,7 @@ class StackView(context: Context) : View(context) {
                 centerPending = true
                 place()
                 invalidate()
+                onMove(0)
             }
         }
     }
@@ -130,8 +136,10 @@ class StackView(context: Context) : View(context) {
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
+            val before = posY
             posX = scroller.currX
             posY = scroller.currY
+            moved(posY - before)
             postInvalidateOnAnimation()
         }
     }
@@ -141,11 +149,32 @@ class StackView(context: Context) : View(context) {
     }
 
     private fun moveTo(x: Int, y: Int) {
+        val before = posY
         posX = x
         posY = y
         clamp()
         invalidate()
+        moved(posY - before)
     }
+
+    /** Called on a single tap. */
+    var onTap: () -> Unit = {}
+
+    /** Called after the view scrolled vertically by [dy] px (positive = down the page). */
+    var onMove: (dy: Int) -> Unit = {}
+
+    private fun moved(dy: Int) {
+        if (dy != 0) onMove(dy)
+    }
+
+    /** True once the images are measured and laid out. */
+    val ready: Boolean get() = layout.count > 0
+
+    /** How far down the stack, 0..1. */
+    val fraction: Float get() = if (maxY() == 0) (if (ready) 1f else 0f) else posY.toFloat() / maxY()
+
+    /** True when scrolled to the very bottom. */
+    val atEnd: Boolean get() = ready && posY >= maxY()
 
     private fun contentWidth() = maxOf(width, layout.width)
     private fun maxX() = maxOf(0, layout.width - width)
