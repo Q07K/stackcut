@@ -22,6 +22,7 @@ import android.widget.TextView
  */
 class ViewerActivity : Activity() {
     private val reading by lazy { Reading(this) }
+    private val prefs by lazy { getSharedPreferences("stackview", Context.MODE_PRIVATE) }
     private lateinit var stack: StackView
     private lateinit var tree: Uri
     private lateinit var episode: Entry
@@ -64,7 +65,24 @@ class ViewerActivity : Activity() {
         titles.addView(label(work.name, 12f, 0xB3FFFFFF.toInt()))
         titles.addView(label(episode.name, 16f, Color.WHITE, bold = true))
         topBar.addView(titles, lp(0, WRAP, 1f))
-        percent = label("", 13f, 0xB3FFFFFF.toInt()).apply { setPadding(dp(8), 0, dp(16), 0) }
+        val fitButton = label("폭 맞춤", 13f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            contentDescription = "폭 맞춤 / 100%"
+        }
+        fun showFit(on: Boolean) {
+            stack.fit = on
+            fitButton.setTextColor(if (on) C.TEXT else Color.WHITE)
+            fitButton.background = rounded(if (on) Color.WHITE else Color.TRANSPARENT, dp(16).toFloat(), dp(1), 0x80FFFFFF.toInt())
+        }
+        showFit(prefs.getBoolean(FIT, false))
+        fitButton.setOnClickListener {
+            val on = !stack.fit
+            prefs.edit().putBoolean(FIT, on).apply()
+            showFit(on)
+        }
+        topBar.addView(fitButton, lp(WRAP, WRAP).apply { leftMargin = dp(8) })
+        percent = label("", 13f, 0xB3FFFFFF.toInt()).apply { setPadding(dp(10), 0, dp(16), 0) }
         topBar.addView(percent)
         root.addView(topBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
@@ -91,9 +109,9 @@ class ViewerActivity : Activity() {
         stack.onMove = { dy -> moved(dy) }
         updateNav()
 
-        val saved = savedInstanceState?.getInt(POS_Y)
-        val startY = saved ?: if (reading.done(docId)) 0 else reading.pos(docId)
-        stack.show(listOf(episode.uri), startY)
+        val saved = savedInstanceState?.getInt(ROW)
+        val startRow = saved ?: if (reading.done(docId)) 0 else reading.pos(docId)
+        stack.show(listOf(episode.uri), startRow)
         Thread {
             val sibs = runCatching { Docs.images(contentResolver, tree, work.docId) }.getOrDefault(emptyList())
             runOnUiThread {
@@ -163,7 +181,7 @@ class ViewerActivity : Activity() {
 
     private fun save() {
         if (!stack.ready) return
-        reading.save(episode.docId, stack.posY, stack.fraction)
+        reading.save(episode.docId, stack.row, stack.fraction)
         reading.opened(work.docId, episode.docId)
     }
 
@@ -174,7 +192,7 @@ class ViewerActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putInt(POS_Y, stack.posY)
+        outState.putInt(ROW, stack.row)
     }
 
     companion object {
@@ -183,7 +201,9 @@ class ViewerActivity : Activity() {
         const val NAME = "name"
         const val WORK = "work"
         const val WORK_NAME = "workName"
-        private const val POS_Y = "posY"
+        private const val ROW = "row"
+        /** Shared preference: fit images to the screen width (true) or show them at 100% (false). Kept across episodes. */
+        private const val FIT = "fit"
 
         /** Opens [episode] (one image of [work]) titled [title], e.g. "3화". */
         fun intent(context: Context, tree: Uri, work: Entry, episode: Entry, title: String): Intent =

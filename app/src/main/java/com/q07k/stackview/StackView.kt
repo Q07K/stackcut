@@ -17,9 +17,13 @@ import android.view.View
 import android.widget.OverScroller
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
- * Images stacked top to bottom at 100%: one image pixel is one screen pixel.
+ * Images stacked top to bottom at 100% (one image pixel is one screen pixel),
+ * or, with [fit], scaled so the widest image fills the view's width.
  * Only the rows near the screen are decoded, in tiles, so images tens of
  * thousands of pixels tall scroll without loading whole.
  */
@@ -27,12 +31,38 @@ class StackView(context: Context) : View(context) {
     private var uris: List<Uri> = emptyList()
     @Volatile private var layout = StackLayout(IntArray(0), IntArray(0), TILE_ROWS)
 
-    /** Scroll position in px: content x / y at the view's left / top edge. */
-    var posX = 0
-        private set
-    var posY = 0
-        private set
-    private var pendingY = 0
+    /** Scroll position in screen px: scaled content x / y at the view's left / top edge. */
+    private var posX = 0
+    private var posY = 0
+    private var pendingRow = 0
+
+    /** Screen px per image px: 1 at 100%, view width / image width when fitted. */
+    private var scale = 1f
+
+    /** Fit the images to the view's width instead of showing them at 100%. Keeps the image row at the top in place. */
+    var fit = false
+        set(v) {
+            if (field == v) return
+            field = v
+            rescale()
+        }
+
+    /** The image row (image px, not screen px) at the view's top; the same at 100% and fitted. */
+    val row: Int get() = (posY / scale).toInt()
+
+    private fun targetScale() = if (fit && width > 0 && layout.width > 0) width.toFloat() / layout.width else 1f
+
+    private fun rescale() {
+        val s = targetScale()
+        if (s == scale) return
+        val r = posY / scale
+        scale = s
+        posY = (r * s).roundToInt()
+        centerPending = true
+        place()
+        invalidate()
+        onMove(0)
+    }
 
     var padTop = 0
         set(v) { field = v; clamp(); invalidate() }
@@ -67,6 +97,8 @@ class StackView(context: Context) : View(context) {
     @Volatile private var wantTo = 0
 
     private val placeholder = Paint().apply { color = 0xFF2A2F3A.toInt() }
+    private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val dst = Rect()
     private val scroller = OverScroller(context)
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
@@ -91,10 +123,10 @@ class StackView(context: Context) : View(context) {
         }
     })
 
-    /** Shows [images] (already in order) from the top, or from [startY] when restoring. */
-    fun show(images: List<Uri>, startY: Int = 0) {
+    /** Shows [images] (already in order) from the top, or from image row [startRow] (see [row]) when restoring. */
+    fun show(images: List<Uri>, startRow: Int = 0) {
         uris = images
-        pendingY = startY
+        pendingRow = startRow
         worker.execute {
             val widths = IntArray(images.size)
             val heights = IntArray(images.size)
@@ -107,7 +139,8 @@ class StackView(context: Context) : View(context) {
             }
             post {
                 layout = StackLayout(widths, heights, TILE_ROWS)
-                posY = pendingY
+                scale = targetScale()
+                posY = (pendingRow * scale).roundToInt()
                 centerPending = true
                 place()
                 invalidate()
@@ -145,6 +178,7 @@ class StackView(context: Context) : View(context) {
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        rescale()
         place()
     }
 
@@ -176,9 +210,10 @@ class StackView(context: Context) : View(context) {
     /** True when scrolled to the very bottom. */
     val atEnd: Boolean get() = ready && posY >= maxY()
 
-    private fun contentWidth() = maxOf(width, layout.width)
-    private fun maxX() = maxOf(0, layout.width - width)
-    private fun maxY() = maxOf(0, padTop + layout.height + padBottom - height)
+    private fun scaledWidth() = (layout.width * scale).roundToInt()
+    private fun scaledHeight() = (layout.height * scale).roundToInt()
+    private fun maxX() = maxOf(0, scaledWidth() - width)
+    private fun maxY() = maxOf(0, padTop + scaledHeight() + padBottom - height)
 
     private fun clamp() {
         posX = posX.coerceIn(0, maxX())
@@ -187,27 +222,30 @@ class StackView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         if (layout.count == 0) return
-        // Content row at the view's top edge, and the visible content rows.
-        val top = posY - padTop
-        val bottom = top + height
-        wantFrom = top - height
-        wantTo = bottom + 2 * height
+        val s = scale
+        // Scaled content y at the view's top edge, and the visible image rows.
+        val origin = posY - padTop
+        val top = floor(origin / s).toInt()
+        val bottom = ceil((origin + height) / s).toInt()
+        val screenRows = ceil(height / s).toInt()
+        wantFrom = top - screenRows
+        wantTo = bottom + 2 * screenRows
 
-        canvas.save()
-        canvas.translate(-posX.toFloat(), -top.toFloat())
-        val cw = contentWidth()
+        // Tile edges are rounded to whole screen pixels, so neighbouring tiles meet without a seam when scaled.
+        val cw = maxOf(width, scaledWidth())
         for (tile in layout.tilesBetween(top, bottom)) {
-            val x = ((cw - layout.imageWidth(tile.image)) / 2).toFloat()
-            val y = (layout.imageTop(tile.image) + tile.top).toFloat()
+            val w = layout.imageWidth(tile.image) * s
+            val left = (cw - w) / 2f - posX
+            val y = layout.imageTop(tile.image)
+            dst.set(left.roundToInt(), ((y + tile.top) * s - origin).roundToInt(), (left + w).roundToInt(), ((y + tile.bottom) * s - origin).roundToInt())
             val bmp = cache.get(tile)
             if (bmp != null) {
-                canvas.drawBitmap(bmp, x, y, null)
+                canvas.drawBitmap(bmp, null, dst, bitmapPaint)
             } else {
-                canvas.drawRect(x, y, x + layout.imageWidth(tile.image), y + (tile.bottom - tile.top), placeholder)
+                canvas.drawRect(dst, placeholder)
                 request(tile)
             }
         }
-        canvas.restore()
         // Decode one screen above and two below, so scrolling rarely shows gray.
         for (tile in layout.tilesBetween(wantFrom, top) + layout.tilesBetween(bottom, wantTo)) {
             if (cache.get(tile) == null) request(tile)

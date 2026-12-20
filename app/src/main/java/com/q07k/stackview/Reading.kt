@@ -6,7 +6,7 @@ import android.content.Context
 class Reading(context: Context) {
     private val p = context.getSharedPreferences("reading", Context.MODE_PRIVATE)
 
-    /** Scroll position (px) the episode was left at. */
+    /** Image row (image px) at the top of the screen when the episode was left; the same at 100% and fitted. */
     fun pos(episode: String): Int = p.getInt("pos:$episode", 0)
 
     /** How far through the episode, 0..1. */
