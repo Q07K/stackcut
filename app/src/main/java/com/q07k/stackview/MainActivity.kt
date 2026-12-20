@@ -12,8 +12,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
-/** One top-level folder: a work (holds episode folders) or a single episode (holds images). */
-data class Shelf(val folder: Entry, val episodes: List<Entry>, val single: Boolean)
+/** One top-level folder: a work, its images the episodes (one image per episode). */
+data class Shelf(val folder: Entry, val episodes: List<Entry>)
 
 /** 서재: the picked folder's sub-folders as a 3-column grid of covers. */
 class MainActivity : CoverMenuActivity() {
@@ -73,16 +73,13 @@ class MainActivity : CoverMenuActivity() {
         val t = tree
         if (t == null || !Docs.canRead(contentResolver, t)) {
             shelves = emptyList()
-            note = "사진 폴더들이 들어 있는 상위 폴더를 골라 주세요."
+            note = "작품 폴더들이 들어 있는 상위 폴더를 골라 주세요."
             render()
             return
         }
         Thread {
             val result = runCatching {
-                Docs.folders(contentResolver, t).map { f ->
-                    val l = Docs.listing(contentResolver, t, f.docId)
-                    Shelf(f, l.folders, single = l.images.isNotEmpty())
-                }
+                Docs.folders(contentResolver, t).map { f -> Shelf(f, Docs.images(contentResolver, t, f.docId)) }
             }
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
@@ -128,31 +125,18 @@ class MainActivity : CoverMenuActivity() {
         setOnLongClickListener { coverMenu(s.folder); true }
     }
 
-    private fun lastName(s: Shelf): String? = reading.last(s.folder.docId)?.let { id -> s.episodes.firstOrNull { it.docId == id }?.name }
-
     private fun state(s: Shelf): String {
-        if (s.single) {
-            val f = reading.fraction(s.folder.docId)
-            return when {
-                f >= Reading.DONE -> "다 봄"
-                f > 0f -> "${(f * 100).toInt()}% 읽는 중"
-                else -> "단편"
-            }
-        }
         val done = s.episodes.count { reading.done(it.docId) }
+        val last = reading.last(s.folder.docId)?.let { id -> s.episodes.indexOfFirst { it.docId == id } } ?: -1
         return when {
             s.episodes.isNotEmpty() && done == s.episodes.size -> "${s.episodes.size}화 · 다 봄"
-            lastName(s) != null -> "${lastName(s)} 읽는 중"
+            last >= 0 -> "${episodeTitle(last)} 읽는 중"
             else -> "${s.episodes.size}화 · 새 작품"
         }
     }
 
     private fun open(s: Shelf) {
         val t = tree ?: return
-        if (s.single) {
-            startActivity(ViewerActivity.intent(this, t, s.folder, work = null))
-            return
-        }
         startActivity(Intent(this, WorkActivity::class.java)
             .putExtra(WorkActivity.TREE, t.toString())
             .putExtra(WorkActivity.FOLDER, s.folder.docId)

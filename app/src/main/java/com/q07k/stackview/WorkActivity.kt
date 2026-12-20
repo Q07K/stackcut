@@ -15,7 +15,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
-/** 작품: a work's cover on top, then its episodes. */
+/** 작품: a work's cover on top, then its episodes (one image each). */
 class WorkActivity : CoverMenuActivity() {
     private val reading by lazy { Reading(this) }
     private lateinit var tree: Uri
@@ -115,7 +115,7 @@ class WorkActivity : CoverMenuActivity() {
     override fun onResume() {
         super.onResume()
         Thread {
-            val result = runCatching { Docs.listing(contentResolver, tree, work.docId).folders }
+            val result = runCatching { Docs.images(contentResolver, tree, work.docId) }
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
                 episodes = result.getOrDefault(emptyList())
@@ -135,10 +135,10 @@ class WorkActivity : CoverMenuActivity() {
         count.text = "총 ${episodes.size}화 · ${done}화 읽음"
 
         buttons.removeAllViews()
-        val last = reading.last(work.docId)?.let { id -> episodes.firstOrNull { it.docId == id } }
-        buttons.addView(pill("첫화 보기", primary = last == null) { episodes.firstOrNull()?.let(::open) }, lp(0, dp(48), 1f))
-        if (last != null) {
-            buttons.addView(pill("${last.name} 이어 보기", primary = true) { open(last) }, lp(0, dp(48), 1f).apply { leftMargin = dp(10) })
+        val last = reading.last(work.docId)?.let { id -> episodes.indexOfFirst { it.docId == id } } ?: -1
+        buttons.addView(pill("첫화 보기", primary = last < 0) { if (episodes.isNotEmpty()) open(0) }, lp(0, dp(48), 1f))
+        if (last >= 0) {
+            buttons.addView(pill("${episodeTitle(last)} 이어 보기", primary = true) { open(last) }, lp(0, dp(48), 1f).apply { leftMargin = dp(10) })
         }
 
         body.removeAllViews()
@@ -151,19 +151,21 @@ class WorkActivity : CoverMenuActivity() {
         head.addView(chip(if (newestFirst) "최신순" else "1화부터") { newestFirst = !newestFirst; render() })
         body.addView(head)
 
-        val ordered = if (newestFirst) episodes.reversed() else episodes
-        ordered.forEach { ep -> body.addView(row(ep)) }
+        val order = if (newestFirst) episodes.indices.reversed() else episodes.indices
+        order.forEach { i -> body.addView(row(i)) }
     }
 
-    private fun row(ep: Entry): View {
+    private fun row(i: Int): View {
+        val ep = episodes[i]
+        val name = episodeTitle(i)
         val f = reading.fraction(ep.docId)
         val finished = f >= Reading.DONE
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(20), dp(10), dp(20), dp(10))
-            setOnClickListener { open(ep) }
-            setOnLongClickListener { coverMenu(ep); true }
+            setOnClickListener { open(i) }
+            setOnLongClickListener { coverMenu(ep.copy(name = name)); true }
         }
         val thumb = coverView()
         row.addView(thumb, lp(dp(96), dp(72)))
@@ -171,7 +173,7 @@ class WorkActivity : CoverMenuActivity() {
         val text = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), 0, 0, 0)
-            addView(label(ep.name, 16f, bold = true))
+            addView(label(name, 16f, bold = true))
             val state = when {
                 finished -> "다 봄"
                 f > 0f -> "${(f * 100).toInt()}% 읽음"
@@ -185,8 +187,8 @@ class WorkActivity : CoverMenuActivity() {
         return row
     }
 
-    private fun open(ep: Entry) {
-        startActivity(ViewerActivity.intent(this, tree, ep, work))
+    private fun open(i: Int) {
+        startActivity(ViewerActivity.intent(this, tree, work, episodes[i], episodeTitle(i)))
     }
 
     companion object {

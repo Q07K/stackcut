@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -15,7 +16,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * One episode's images, joined top to bottom at 100%. A tap shows or hides
+ * One episode (one image) at 100%. A tap shows or hides
  * the bars (title and progress on top, previous / list / next below); they
  * hide while scrolling down and come back at the end.
  */
@@ -24,7 +25,7 @@ class ViewerActivity : Activity() {
     private lateinit var stack: StackView
     private lateinit var tree: Uri
     private lateinit var episode: Entry
-    private var work: Entry? = null
+    private lateinit var work: Entry
     private var siblings: List<Entry> = emptyList()
 
     private lateinit var topBar: LinearLayout
@@ -38,15 +39,14 @@ class ViewerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tree = Uri.parse(intent.getStringExtra(TREE))
-        val docId = intent.getStringExtra(FOLDER) ?: return finish()
-        episode = Entry(intent.getStringExtra(NAME) ?: "", docId, Uri.EMPTY, isDir = true)
-        work = intent.getStringExtra(WORK)?.let { Entry(intent.getStringExtra(WORK_NAME) ?: "", it, Uri.EMPTY, isDir = true) }
+        val docId = intent.getStringExtra(EPISODE) ?: return finish()
+        val workId = intent.getStringExtra(WORK) ?: return finish()
+        episode = Entry(intent.getStringExtra(NAME) ?: "", docId, DocumentsContract.buildDocumentUriUsingTree(tree, docId))
+        work = Entry(intent.getStringExtra(WORK_NAME) ?: "", workId, Uri.EMPTY, isDir = true)
 
         val root = FrameLayout(this).apply { setBackgroundColor(C.VIEWER_BG) }
         stack = StackView(this)
         root.addView(stack)
-        val message = label("", 16f, Color.LTGRAY).apply { gravity = Gravity.CENTER }
-        root.addView(message, FrameLayout.LayoutParams(MATCH, MATCH))
 
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -61,7 +61,7 @@ class ViewerActivity : Activity() {
             setOnClickListener { finish() }
         }, lp(dp(48), dp(48)))
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        work?.let { titles.addView(label(it.name, 12f, 0xB3FFFFFF.toInt())) }
+        titles.addView(label(work.name, 12f, 0xB3FFFFFF.toInt()))
         titles.addView(label(episode.name, 16f, Color.WHITE, bold = true))
         topBar.addView(titles, lp(0, WRAP, 1f))
         percent = label("", 13f, 0xB3FFFFFF.toInt()).apply { setPadding(dp(8), 0, dp(16), 0) }
@@ -93,16 +93,13 @@ class ViewerActivity : Activity() {
 
         val saved = savedInstanceState?.getInt(POS_Y)
         val startY = saved ?: if (reading.done(docId)) 0 else reading.pos(docId)
+        stack.show(listOf(episode.uri), startY)
         Thread {
-            val images = runCatching { Docs.listing(contentResolver, tree, docId).images }
-            val sibs = work?.let { w -> runCatching { Docs.listing(contentResolver, tree, w.docId).folders }.getOrDefault(emptyList()) }
+            val sibs = runCatching { Docs.images(contentResolver, tree, work.docId) }.getOrDefault(emptyList())
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
-                siblings = sibs ?: emptyList()
+                siblings = sibs
                 updateNav()
-                images.onSuccess {
-                    if (it.isEmpty()) message.text = "이 폴더에 사진이 없어요." else stack.show(it.map { e -> e.uri }, startY)
-                }.onFailure { message.text = "폴더를 읽을 수 없어요." }
             }
         }.start()
     }
@@ -147,23 +144,19 @@ class ViewerActivity : Activity() {
     }
 
     private fun go(step: Int) {
-        val target = siblings.getOrNull(index() + step) ?: return
+        val i = index() + step
+        val target = siblings.getOrNull(i) ?: return
         save()
-        startActivity(intent(this, tree, target, work))
+        startActivity(intent(this, tree, work, target, episodeTitle(i)))
         finish()
         overridePendingTransition(0, 0)
     }
 
     private fun openList() {
-        val w = work
-        if (w == null) {
-            finish()
-            return
-        }
         startActivity(Intent(this, WorkActivity::class.java)
             .putExtra(WorkActivity.TREE, tree.toString())
-            .putExtra(WorkActivity.FOLDER, w.docId)
-            .putExtra(WorkActivity.NAME, w.name)
+            .putExtra(WorkActivity.FOLDER, work.docId)
+            .putExtra(WorkActivity.NAME, work.name)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         finish()
     }
@@ -171,7 +164,7 @@ class ViewerActivity : Activity() {
     private fun save() {
         if (!stack.ready) return
         reading.save(episode.docId, stack.posY, stack.fraction)
-        reading.opened(work?.docId ?: episode.docId, episode.docId)
+        reading.opened(work.docId, episode.docId)
     }
 
     override fun onPause() {
@@ -186,17 +179,19 @@ class ViewerActivity : Activity() {
 
     companion object {
         const val TREE = "tree"
-        const val FOLDER = "folder"
+        const val EPISODE = "episode"
         const val NAME = "name"
         const val WORK = "work"
         const val WORK_NAME = "workName"
         private const val POS_Y = "posY"
 
-        fun intent(context: Context, tree: Uri, episode: Entry, work: Entry?): Intent =
+        /** Opens [episode] (one image of [work]) titled [title], e.g. "3화". */
+        fun intent(context: Context, tree: Uri, work: Entry, episode: Entry, title: String): Intent =
             Intent(context, ViewerActivity::class.java)
                 .putExtra(TREE, tree.toString())
-                .putExtra(FOLDER, episode.docId)
-                .putExtra(NAME, episode.name)
-                .apply { work?.let { putExtra(WORK, it.docId).putExtra(WORK_NAME, it.name) } }
+                .putExtra(EPISODE, episode.docId)
+                .putExtra(NAME, title)
+                .putExtra(WORK, work.docId)
+                .putExtra(WORK_NAME, work.name)
     }
 }

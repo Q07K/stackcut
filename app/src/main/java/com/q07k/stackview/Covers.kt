@@ -16,8 +16,8 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 /**
- * Folder thumbnails, 3:4. One the user chose (saved in app storage) wins;
- * otherwise the top of the folder's first image, or of its first episode's.
+ * Work and episode thumbnails, 3:4. One the user chose (saved in app storage) wins;
+ * otherwise the top of the episode's image, or of the work's first episode.
  */
 object Covers {
     private const val WIDTH = 480
@@ -45,7 +45,7 @@ object Covers {
         memory.remove(docId)
     }
 
-    /** Shows the thumbnail of [folder] in [view], loading it off the main thread. */
+    /** Shows the thumbnail of [folder] (a work folder or an episode image) in [view], loading it off the main thread. */
     fun into(view: ImageView, tree: Uri, folder: Entry) {
         view.tag = folder.docId
         memory.get(folder.docId)?.let { view.setImageBitmap(it); return }
@@ -60,15 +60,9 @@ object Covers {
 
     private fun load(context: Context, tree: Uri, folder: Entry): Bitmap? {
         customFile(context, folder.docId).takeIf { it.exists() }?.let { return BitmapFactory.decodeFile(it.path) }
-        val image = firstImage(context, tree, folder.docId) ?: return null
+        val image = if (folder.isDir) Docs.images(context.contentResolver, tree, folder.docId).firstOrNull()?.uri ?: return null
+        else folder.uri
         return topOf(context, image)
-    }
-
-    private fun firstImage(context: Context, tree: Uri, docId: String): Uri? {
-        val listing = Docs.listing(context.contentResolver, tree, docId)
-        listing.images.firstOrNull()?.let { return it.uri }
-        val first = listing.folders.firstOrNull() ?: return null
-        return Docs.listing(context.contentResolver, tree, first.docId).images.firstOrNull()?.uri
     }
 
     /** The top 3:4 of [image], scaled down to about [WIDTH] px wide. */

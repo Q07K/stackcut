@@ -8,8 +8,8 @@ import android.provider.DocumentsContract.Document
 /** A file or folder under the picked tree. */
 data class Entry(val name: String, val docId: String, val uri: Uri, val isDir: Boolean = false)
 
-/** A folder's contents. A folder with images is an episode; one with only sub-folders is a work. */
-data class Listing(val folders: List<Entry>, val images: List<Entry>)
+/** An episode's title: its place among the work's images, counted from 1 (000.png is 1화). */
+fun episodeTitle(index: Int) = "${index + 1}화"
 
 /** Reads the folder the user picked through the system picker (SAF). */
 object Docs {
@@ -17,23 +17,14 @@ object Docs {
     fun canRead(cr: ContentResolver, tree: Uri): Boolean =
         cr.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
 
-    /** Sub-folders of the picked folder. Throws if the folder can no longer be read. */
+    /** Sub-folders of the picked folder, hidden ones (".thumbnails") left out. Throws if the folder can no longer be read. */
     fun folders(cr: ContentResolver, tree: Uri): List<Entry> =
         children(cr, tree, DocumentsContract.getTreeDocumentId(tree)) { it == Document.MIME_TYPE_DIR }
+            .filterNot { it.name.startsWith(".") }
 
-    /** Images directly inside the folder [folderDocId]. */
+    /** A work's episodes: the images directly inside [folderDocId], one image per episode, in order (000, 001, …). */
     fun images(cr: ContentResolver, tree: Uri, folderDocId: String): List<Entry> =
-        children(cr, tree, folderDocId) { it.startsWith("image/") }
-
-    /** What a folder holds: sub-folders sorted by name, images in reading order. */
-    fun listing(cr: ContentResolver, tree: Uri, folderDocId: String): Listing {
-        val folders = ArrayList<Entry>()
-        val images = ArrayList<Entry>()
-        children(cr, tree, folderDocId) { mime ->
-            mime == Document.MIME_TYPE_DIR || mime.startsWith("image/")
-        }.forEach { e -> if (e.isDir) folders += e else images += e }
-        return Listing(sortFolders(folders, descending = false) { it.name }, sortImages(images) { it.name })
-    }
+        sortImages(children(cr, tree, folderDocId) { it.startsWith("image/") }) { it.name }
 
     private fun children(cr: ContentResolver, tree: Uri, parentDocId: String, keep: (String) -> Boolean): List<Entry> {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId)
