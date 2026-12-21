@@ -1,4 +1,4 @@
-# stackcut
+# stackcut (Windows 편집기)
 
 여러 이미지를 위에서 아래로 이어 붙여 한 장으로 만들고, 자르고 공백을 넣어 다듬은 뒤 무손실 PNG로 내보내는 Windows용 편집기입니다.
 
@@ -25,7 +25,10 @@ stackcut export <입력...> -f png|slices|tiff|pdf -o <경로> [--best] [--slice
 
 ## 직접 빌드
 
+`desktop/` 폴더 안에서 실행합니다. C 런타임 정적 링크 설정(`desktop/.cargo/config.toml`)은 이 폴더에서 실행할 때만 적용됩니다.
+
 ```
+cd desktop
 cargo test
 cargo build --release
 ```

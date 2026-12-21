@@ -10,6 +10,12 @@ on:
 permissions:
   contents: write
 
+# The desktop app lives in desktop/. Cargo reads desktop/.cargo/config.toml (static CRT)
+# only when run from inside desktop/, so every run step starts there.
+defaults:
+  run:
+    working-directory: desktop
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -19,6 +25,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
 
       - name: Test
         run: cargo test --locked
@@ -36,12 +44,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: stackcut-windows-x64
-          path: dist/stackcut.exe
+          path: desktop/dist/stackcut.exe
           if-no-files-found: error
 
       - name: Publish release (tags v*)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/stackcut.exe
+          files: desktop/dist/stackcut.exe
           generate_release_notes: true
