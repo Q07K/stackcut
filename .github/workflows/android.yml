@@ -1,0 +1,98 @@
+name: android
+
+# Every push or PR that touches android/ runs the tests and builds a debug APK.
+# A tag android-vX.Y.Z (matching versionName in android/app/build.gradle.kts) also builds
+# the AAB and APK signed with the upload key, attaches them to a GitHub release, and, when
+# PLAY_SERVICE_ACCOUNT_JSON is set, uploads the AAB to the Play internal testing track.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   ANDROID_KEYSTORE_BASE64   base64 of %USERPROFILE%\.android-keys\stackview-upload.p12
+#   ANDROID_KEYSTORE_PASSWORD the upload key password
+#   PLAY_SERVICE_ACCOUNT_JSON (optional) Play Console service account key, JSON
+
+on:
+  push:
+    branches: [main]
+    tags: ["android-v*"]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: android
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # Secrets can't be read in `if:`; this lets the Play step skip when it isn't set.
+      PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and debug APK
+        run: ./gradlew --no-daemon test assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stackview-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Check tag matches versionName
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        run: |
+          version="${GITHUB_REF_NAME#android-v}"
+          grep -q "versionName = \"$version\"" app/build.gradle.kts \
+            || { echo "tag $GITHUB_REF_NAME does not match versionName in app/build.gradle.kts"; exit 1; }
+
+      - name: Signed AAB and APK
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STACKVIEW_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE_BASE64" ] && [ -n "$STACKVIEW_KS_PASS" ] \
+            || { echo "ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD secrets are required"; exit 1; }
+          keystore="$RUNNER_TEMP/stackview-upload.p12"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$keystore"
+          ./gradlew --no-daemon "-Pstackview.keystore=$keystore" bundleRelease assembleRelease
+          rm -f "$keystore"
+          # Without the key, the build falls back to the debug key; refuse that.
+          keytool -printcert -jarfile app/build/outputs/bundle/release/app-release.aab | grep -q "CN=stackview" \
+            || { echo "AAB is not signed with the upload key"; exit 1; }
+          mkdir -p dist
+          cp app/build/outputs/bundle/release/app-release.aab "dist/stackview-${GITHUB_REF_NAME#android-v}.aab"
+          cp app/build/outputs/apk/release/app-release.apk "dist/stackview-${GITHUB_REF_NAME#android-v}.apk"
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: stackview ${{ github.ref_name }}
+          files: |
+            android/dist/*.apk
+            android/dist/*.aab
+          generate_release_notes: true
+
+      - name: Upload to Play internal testing
+        if: startsWith(github.ref, 'refs/tags/android-v') && env.PLAY_JSON != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.q07k.stackview
+          releaseFiles: android/dist/*.aab
+          track: internal
+          status: completed

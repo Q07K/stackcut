@@ -15,18 +15,32 @@ import android.widget.TextView
 /** One top-level folder: a work, its images the episodes (one image per episode). */
 data class Shelf(val folder: Entry, val episodes: List<Entry>)
 
-/** 서재: the picked folder's sub-folders as a 3-column grid of covers. */
+/** A 서재 tab with its own picked folder. 툰 keeps the pref key from before tabs existed. */
+enum class Tab(val title: String, val treeKey: String) {
+    TOON("툰", "tree"),
+    NOVEL("소설", "tree.novel"),
+}
+
+/** 서재: the current tab's picked folder, its sub-folders as a 3-column grid of covers. */
 class MainActivity : CoverMenuActivity() {
     private val prefs by lazy { getSharedPreferences("stackview", Context.MODE_PRIVATE) }
     private val reading by lazy { Reading(this) }
     private lateinit var body: LinearLayout
     private lateinit var sortChip: TextView
+    private lateinit var tabViews: Map<Tab, TextView>
     private var shelves: List<Shelf> = emptyList()
     private var note: String? = null
+    private var loads = 0
+
+    private var tab: Tab
+        get() = prefs.getString("tab", null)?.let { name -> Tab.entries.firstOrNull { it.name == name } } ?: Tab.TOON
+        set(v) = prefs.edit().putString("tab", v.name).apply()
+
+    private fun treeOf(t: Tab): Uri? = prefs.getString(t.treeKey, null)?.let(Uri::parse)
 
     private var tree: Uri?
-        get() = prefs.getString("tree", null)?.let(Uri::parse)
-        set(v) = prefs.edit().putString("tree", v?.toString()).apply()
+        get() = treeOf(tab)
+        set(v) = prefs.edit().putString(tab.treeKey, v?.toString()).apply()
 
     private var descending: Boolean
         get() = prefs.getBoolean("descending", false)
@@ -42,7 +56,14 @@ class MainActivity : CoverMenuActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        bar.addView(label("서재", 22f, bold = true), lp(0, WRAP, 1f))
+        bar.addView(label("서재", 22f, bold = true))
+        tabViews = Tab.entries.associateWith { t ->
+            label(t.title, 17f, bold = true).apply {
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { switchTo(t) }
+            }.also { bar.addView(it, lp(WRAP, WRAP).apply { leftMargin = dp(if (t.ordinal == 0) 10 else 0) }) }
+        }
+        bar.addView(View(this), lp(0, 0, 1f))
         sortChip = chip("") { descending = !descending; render() }
         bar.addView(sortChip)
         bar.addView(ImageView(this).apply {
@@ -69,11 +90,21 @@ class MainActivity : CoverMenuActivity() {
         load()
     }
 
+    private fun switchTo(t: Tab) {
+        if (t == tab) return
+        tab = t
+        shelves = emptyList()
+        note = null
+        render()
+        load()
+    }
+
     private fun load() {
         val t = tree
+        val id = ++loads
         if (t == null || !Docs.canRead(contentResolver, t)) {
             shelves = emptyList()
-            note = "작품 폴더들이 들어 있는 상위 폴더를 골라 주세요."
+            note = "${tab.title} 작품 폴더들이 들어 있는 상위 폴더를 골라 주세요."
             render()
             return
         }
@@ -82,7 +113,8 @@ class MainActivity : CoverMenuActivity() {
                 Docs.folders(contentResolver, t).map { f -> Shelf(f, Docs.images(contentResolver, t, f.docId)) }
             }
             runOnUiThread {
-                if (isFinishing) return@runOnUiThread
+                // A tab switch while reading started a newer load; drop this one.
+                if (isFinishing || id != loads) return@runOnUiThread
                 result.onSuccess { shelves = it; note = if (it.isEmpty()) "이 폴더 안에 하위 폴더가 없어요." else null }
                     .onFailure { shelves = emptyList(); note = "폴더를 읽을 수 없어요. 폴더를 다시 골라 주세요." }
                 render()
@@ -92,6 +124,7 @@ class MainActivity : CoverMenuActivity() {
 
     private fun render() {
         sortChip.text = if (descending) "이름순 ↓" else "이름순 ↑"
+        tabViews.forEach { (t, v) -> v.setTextColor(if (t == tab) C.TEXT else C.SUB) }
         body.removeAllViews()
         note?.let {
             body.addView(label(it, 15f, C.SUB, lines = 0).apply { setPadding(dp(20), dp(24), dp(20), dp(24)) })
@@ -155,7 +188,9 @@ class MainActivity : CoverMenuActivity() {
         val picked = data?.data
         if (requestCode != PICK_TREE || resultCode != RESULT_OK || picked == null) return
         tree?.let { old ->
-            if (old != picked) runCatching {
+            // The other tab may use the same folder; keep its permission then.
+            val inUse = Tab.entries.any { it != tab && treeOf(it) == old }
+            if (old != picked && !inUse) runCatching {
                 contentResolver.releasePersistableUriPermission(old, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
