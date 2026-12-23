@@ -33,6 +33,7 @@ stackcut으로 만든 이미지를 폰에서 **열자마자 100%(이미지 1px =
 ## GitHub Actions
 - `android/` 를 바꾼 푸시·PR마다 테스트와 디버그 APK 빌드를 돌리고, APK를 아티팩트(`stackview-debug-apk`)로 남긴다.
 - `android-vX.Y.Z` 태그(예: `android-v0.6.0`, `versionName`과 같아야 한다)를 올리면 업로드 키로 서명한 AAB·APK를 GitHub 릴리스에 붙인다.
+  같은 APK로 `android-latest` 릴리스의 [stackview.apk](https://github.com/Q07K/stackcut/releases/download/android-latest/stackview.apk)도 바꾼다. 이 링크는 버전이 올라도 그대로다.
   `PLAY_SERVICE_ACCOUNT_JSON` 시크릿이 있으면 AAB를 Play 내부 테스트 트랙에도 올린다.
 - 필요한 저장소 시크릿: `ANDROID_KEYSTORE_BASE64`(업로드 키 p12를 base64로), `ANDROID_KEYSTORE_PASSWORD`, 선택으로 `PLAY_SERVICE_ACCOUNT_JSON`.
 - Play API는 앱에 버전이 하나라도 있어야 올릴 수 있어서, 첫 AAB는 Play Console에서 손으로 올린다.

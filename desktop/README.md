@@ -12,7 +12,7 @@
 
 ## 내려받기
 
-[Releases](https://github.com/Q07K/stackcut/releases)에서 `stackcut.exe`를 받아 바로 실행합니다. C 런타임을 정적으로 링크하므로 Visual C++ 재배포 패키지 없이 실행됩니다.
+[stackcut.exe](https://github.com/Q07K/stackcut/releases/latest/download/stackcut.exe)(항상 최신 버전)를 받아 바로 실행합니다. C 런타임을 정적으로 링크하므로 Visual C++ 재배포 패키지 없이 실행됩니다.
 
 ## 명령줄
 

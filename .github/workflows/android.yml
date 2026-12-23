@@ -86,6 +86,17 @@ jobs:
             android/dist/*.apk
             android/dist/*.aab
           generate_release_notes: true
+          # "Latest" belongs to the desktop app: releases/latest/download/stackcut.exe.
+          make_latest: "false"
+
+      # Fixed link: releases/download/android-latest/stackview.apk
+      - name: Replace the APK behind the fixed link
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "dist/stackview-${GITHUB_REF_NAME#android-v}.apk" "$RUNNER_TEMP/stackview.apk"
+          gh release upload android-latest "$RUNNER_TEMP/stackview.apk" --clobber
 
       - name: Upload to Play internal testing
         if: startsWith(github.ref, 'refs/tags/android-v') && env.PLAY_JSON != ''

@@ -9,5 +9,7 @@
 
 ## 내려받기
 
-- Windows: [Releases](https://github.com/Q07K/stackcut/releases)에서 `stackcut.exe`를 받습니다.
-- Android: [android/README.md](android/README.md)의 빌드·배포 방법을 따릅니다.
+- Windows: [stackcut.exe](https://github.com/Q07K/stackcut/releases/latest/download/stackcut.exe)
+- Android: [stackview.apk](https://github.com/Q07K/stackcut/releases/download/android-latest/stackview.apk)
+
+두 링크는 항상 최신 버전을 받습니다.
