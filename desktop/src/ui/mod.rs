@@ -601,7 +601,7 @@ const KEYS: &[(&str, &str)] = &[
     ("D", "구간 자르기"),
     ("Esc", "선택 취소"),
     ("B", "공백 넣기 (높이는 옆 칸, 색은 스포이드)"),
-    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter, 600 버튼)"),
+    ("C", "좌우 여백 자르기 (노란 선 드래그, ←→, Tab, Enter, 550·600 버튼)"),
     ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행 (우클릭으로 기록)"),
     ("Ctrl+0 · Ctrl+1", "가로폭을 창에 맞춤 · 100%"),
     ("Ctrl+S", "저장"),
@@ -695,10 +695,7 @@ fn bar_left(ui: &mut egui::Ui, ed: &mut Editor, out: &mut BarOut) {
     widgets::vsep(ui, 4.0);
 }
 
-/// Blank heights offered next to the height field.
-const BLANK_PRESETS: [u32; 5] = [20, 40, 80, 160, 200];
-
-/// The blank height: typed in (digits only, applied as typed), or picked from the presets.
+/// The blank height: typed in (digits only, applied as typed).
 fn blank_height(ui: &mut egui::Ui, ed: &mut Editor) {
     let id = egui::Id::unique("blank_h");
     let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| ed.blank_height.to_string());
@@ -715,18 +712,7 @@ fn blank_height(ui: &mut egui::Ui, ed: &mut Editor) {
     } else {
         ui.data_mut(|d| d.remove::<String>(id));
     }
-    let more = widgets::button(ui, Kind::Tool, "px ▾", 28.0, true).on_hover_text("자주 쓰는 높이");
-    egui::Popup::from_toggle_button_response(&more).show(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for v in BLANK_PRESETS {
-            let on = ed.blank_height == v;
-            let b = egui::Button::new(RichText::new(format!("{v} px")).color(if on { widgets::BLUE } else { widgets::BODY })).frame_when_inactive(false).min_size(egui::vec2(96.0, 28.0));
-            if ui.add(b).clicked() {
-                ed.blank_height = v;
-                ui.close();
-            }
-        }
-    });
+    ui.label("px");
 }
 
 /// A 28 px button with an eyedropper drawn on it; blue while the eyedropper is on.
@@ -817,8 +803,8 @@ fn parse_px(text: &str) -> Option<f64> {
 /// Key under which the left crop width field keeps its widget id (see the Tab handling).
 const CROP_LEFT_FIELD: &str = "crop_left_field";
 
-/// Columns the 600 button cuts from each side.
-const SIDE_PRESET: u32 = 600;
+/// Columns the one-click buttons cut from each side.
+const SIDE_PRESETS: [u32; 2] = [550, 600];
 
 /// Side-crop mode: the mode chip and the two widths, in place of the edit buttons.
 fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
@@ -860,10 +846,12 @@ fn crop_controls(ui: &mut egui::Ui, ed: &mut Editor) {
     if r.drag_stopped() || r.lost_focus() {
         ed.end_crop_gesture();
     }
-    // The width this user always cuts from both sides, in one click.
-    let tip = format!("양옆을 {SIDE_PRESET} px씩 자릅니다");
-    if widgets::button(ui, Kind::Secondary, &SIDE_PRESET.to_string(), 32.0, full > 2 * SIDE_PRESET).on_hover_text(&tip).on_disabled_hover_text("이미지 폭이 너무 좁습니다").clicked() {
-        ed.set_crop(SIDE_PRESET, full - SIDE_PRESET);
+    // The widths this user usually cuts from both sides, in one click.
+    for v in SIDE_PRESETS {
+        let tip = format!("양옆을 {v} px씩 자릅니다");
+        if widgets::button(ui, Kind::Secondary, &v.to_string(), 32.0, full > 2 * v).on_hover_text(&tip).on_disabled_hover_text("이미지 폭이 너무 좁습니다").clicked() {
+            ed.set_crop(v, full - v);
+        }
     }
 }
 
