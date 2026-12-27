@@ -176,13 +176,11 @@ class WorkActivity : CoverMenuActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), 0, 0, 0)
             addView(label(name, 16f, bold = true))
-            val state = when {
-                finished -> "다 봄"
-                f > 0f -> "${(f * 100).toInt()}% 읽음"
-                else -> ""
+            // A finished episode has no state line; the row is dimmed instead.
+            if (f > 0f && !finished) {
+                addView(label("${(f * 100).toInt()}% 읽음", 13f, C.SUB).apply { setPadding(0, dp(6), 0, 0) })
+                addView(progressBar(f), lp(dp(120), dp(3)).apply { topMargin = dp(8) })
             }
-            if (state.isNotEmpty()) addView(label(state, 13f, C.SUB).apply { setPadding(0, dp(6), 0, 0) })
-            if (f > 0f && !finished) addView(progressBar(f), lp(dp(120), dp(3)).apply { topMargin = dp(8) })
         }
         row.addView(text, lp(0, WRAP, 1f))
         if (finished) row.alpha = 0.45f

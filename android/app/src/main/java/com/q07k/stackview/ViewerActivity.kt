@@ -3,6 +3,7 @@ package com.q07k.stackview
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -13,12 +14,14 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
+import kotlin.math.roundToInt
 
 /**
  * One episode (one image) at 100%. A tap shows or hides
- * the bars (title and progress on top, previous / list / next below); they
- * hide while scrolling down and come back at the end.
+ * the bars (title on top; a slider to move through the episode, then previous /
+ * list / next below); they hide while scrolling down and come back at the end.
  */
 class ViewerActivity : Activity() {
     private val reading by lazy { Reading(this) }
@@ -32,10 +35,13 @@ class ViewerActivity : Activity() {
     private lateinit var topBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private lateinit var percent: TextView
+    private lateinit var slider: SeekBar
     private lateinit var prev: TextView
     private lateinit var next: TextView
     private var barsShown = true
     private var downSinceShown = 0
+    /** True while the slider, not a finger on the page, is what moves the page. */
+    private var sliding = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,20 +87,48 @@ class ViewerActivity : Activity() {
             prefs.edit().putBoolean(FIT, on).apply()
             showFit(on)
         }
-        topBar.addView(fitButton, lp(WRAP, WRAP).apply { leftMargin = dp(8) })
-        percent = label("", 13f, 0xB3FFFFFF.toInt()).apply { setPadding(dp(10), 0, dp(16), 0) }
-        topBar.addView(percent)
+        topBar.addView(fitButton, lp(WRAP, WRAP).apply { leftMargin = dp(8); rightMargin = dp(16) })
         root.addView(topBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
         bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(C.BAR)
+            isClickable = true // a touch between the controls must not reach the page
         }
+        val place = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), 0, dp(8), 0)
+        }
+        percent = label("", 13f, Color.WHITE, bold = true)
+        place.addView(percent, lp(dp(40), WRAP))
+        slider = SeekBar(this).apply {
+            max = SLIDER_STEPS
+            progressTintList = ColorStateList.valueOf(Color.WHITE)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.WHITE)
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            contentDescription = "위치 이동"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    sliding = true
+                    stack.seek(value / SLIDER_STEPS.toFloat())
+                    sliding = false
+                }
+
+                override fun onStartTrackingTouch(bar: SeekBar) {}
+                override fun onStopTrackingTouch(bar: SeekBar) = moved(0)
+            })
+        }
+        place.addView(slider, lp(0, dp(44), 1f))
+        bottomBar.addView(place)
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         prev = barButton("‹  이전화") { go(-1) }
         next = barButton("다음화  ›") { go(1) }
-        bottomBar.addView(prev, lp(0, dp(56), 1f))
-        bottomBar.addView(barButton("목록") { openList() }, lp(0, dp(56), 1f))
-        bottomBar.addView(next, lp(0, dp(56), 1f))
+        nav.addView(prev, lp(0, dp(56), 1f))
+        nav.addView(barButton("목록") { openList() }, lp(0, dp(56), 1f))
+        nav.addView(next, lp(0, dp(56), 1f))
+        bottomBar.addView(nav)
         root.addView(bottomBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
 
         setContentView(root)
@@ -144,6 +178,8 @@ class ViewerActivity : Activity() {
 
     private fun moved(dy: Int) {
         percent.text = if (stack.ready) "${(stack.fraction * 100).toInt()}%" else ""
+        if (sliding) return // the bars stay while the slider is used
+        slider.progress = (stack.fraction * SLIDER_STEPS).roundToInt()
         if (stack.atEnd) {
             showBars(true)
             return
@@ -204,6 +240,7 @@ class ViewerActivity : Activity() {
         private const val ROW = "row"
         /** Shared preference: fit images to the screen width (true) or show them at 100% (false). Kept across episodes. */
         private const val FIT = "fit"
+        private const val SLIDER_STEPS = 10_000
 
         /** Opens [episode] (one image of [work]) titled [title], e.g. "3화". */
         fun intent(context: Context, tree: Uri, work: Entry, episode: Entry, title: String): Intent =

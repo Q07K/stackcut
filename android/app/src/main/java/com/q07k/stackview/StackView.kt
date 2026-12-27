@@ -191,6 +191,12 @@ class StackView(context: Context) : View(context) {
         moved(posY - before)
     }
 
+    /** Jumps to [fraction] (0..1) of the way down, stopping any fling. */
+    fun seek(fraction: Float) {
+        scroller.forceFinished(true)
+        moveTo(posX, (maxY() * fraction).roundToInt())
+    }
+
     /** Called on a single tap. */
     var onTap: () -> Unit = {}
 
